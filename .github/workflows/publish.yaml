@@ -28,7 +28,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install project and test dependencies
-        run: python -m pip install -e ".[test,faker]"
+        run: python -m pip install -e ".[test,faker,graphql,soap]"
       - name: Run tests
         run: python -m pytest
 

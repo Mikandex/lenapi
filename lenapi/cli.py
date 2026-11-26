@@ -72,6 +72,12 @@ PORT = 8009
 WEBSOCKET_ALLOWED_ORIGINS = []
 DATABASE_TYPE = "sqlite"  # "sqlite", "mysql", "postgresql", or "mongodb".
 DATABASE_URL = f"sqlite:///{BASE_DIR / 'lenapi.db'}"
+# SQL connections close when a request/session returns them to the pool by default.
+# Set a positive age to reuse them; expired connections are recycled on checkout.
+DATABASE_CONN_MAX_AGE = 0  # seconds; 0 closes a connection when it returns to the pool.
+DATABASE_POOL_SIZE = 5  # Maximum retained/check-out pool slots per sync or async engine.
+DATABASE_MAX_OVERFLOW = 0  # Extra simultaneous connections beyond DATABASE_POOL_SIZE.
+DATABASE_POOL_TIMEOUT = 30  # Seconds to wait for a pool slot before raising an error.
 # Optional when DATABASE_URL already contains a MongoDB database path.
 MONGODB_DATABASE = os.getenv("MONGODB_DATABASE", "")
 ACTIVATE_ASYNC = True  # Async access uses the same database and URL as sync access.
@@ -420,6 +426,84 @@ def _mounted_app_reload_dirs(app_import_string: str, fallback: Path) -> list[str
     return [str(path) for path in sorted(directories)]
 
 
+def _deployment_config_findings(settings, *, deploy: bool = False):
+    """Return safe-to-print project configuration findings without secrets."""
+    findings: list[tuple[str, str]] = []
+
+    def add(level, message):
+        findings.append((level, message))
+
+    if deploy and bool(getattr(settings, "DEBUG", False)):
+        add("ERROR", "DEBUG must be False for deployment")
+
+    token_settings = getattr(settings, "TOKEN", {})
+    token_secret = token_settings.get("SECRET_KEY") if isinstance(token_settings, dict) else None
+    secret = token_secret or getattr(settings, "SECRET_KEY", None)
+    if not isinstance(secret, str) or len(secret) < 32 or "__LENAPI_" in secret:
+        add("ERROR" if deploy else "WARNING", "SECRET_KEY must be a private value with at least 32 characters")
+
+    auth_method = str(getattr(settings, "AUTHENTICATION", "jwt")).strip().lower()
+    if auth_method == "api_key":
+        api_key = getattr(settings, "API_KEY", None)
+        if not isinstance(api_key, str) or len(api_key) < 32 or "__LENAPI_" in api_key:
+            add("ERROR" if deploy else "WARNING", "API_KEY authentication requires a private key with at least 32 characters")
+
+    security_storage = str(getattr(settings, "SECURITY_STORAGE", "database")).strip().lower()
+    if security_storage not in {"database", "redis", "memory"}:
+        add("ERROR", "SECURITY_STORAGE must be database, redis, or memory")
+    elif deploy and security_storage == "memory":
+        add("ERROR", "SECURITY_STORAGE=memory is process-local and unsuitable for deployment")
+
+    cache_backend = str(getattr(settings, "CACHE_BACKEND", "memory")).strip().lower()
+    if cache_backend not in {"memory", "database", "redis"}:
+        add("ERROR", "CACHE_BACKEND must be memory, database, or redis")
+    elif deploy and cache_backend == "memory":
+        add("WARNING", "CACHE_BACKEND=memory is process-local and is not shared between workers")
+
+    database_type = str(getattr(settings, "DATABASE_TYPE", "sqlite")).strip().lower()
+    database_url = getattr(settings, "DATABASE_URL", None)
+    supported_types = {"sqlite", "mysql", "postgres", "postgresql", "mongodb"}
+    if database_type not in supported_types:
+        add("ERROR", "DATABASE_TYPE must be sqlite, mysql, postgresql, or mongodb")
+    elif not isinstance(database_url, str) or not database_url.strip():
+        add("ERROR", "DATABASE_URL must be set")
+    else:
+        try:
+            parsed = urlparse(database_url.strip())
+        except ValueError:
+            parsed = None
+            add("ERROR", "DATABASE_URL is not a valid URL")
+        if parsed is not None:
+            url_backend = parsed.scheme.partition("+")[0].lower()
+            if url_backend == "postgres":
+                url_backend = "postgresql"
+            expected_backend = "postgresql" if database_type == "postgres" else database_type
+            if url_backend != expected_backend:
+                add("ERROR", "DATABASE_URL scheme does not match DATABASE_TYPE")
+            if (
+                database_type == "mongodb"
+                and not parsed.path.strip("/")
+                and not getattr(settings, "MONGODB_DATABASE", "")
+            ):
+                add("ERROR", "MongoDB DATABASE_URL needs a database name in its path or MONGODB_DATABASE")
+
+    if deploy:
+        if bool(getattr(settings, "ADMIN_ENABLED", False)) and getattr(settings, "ADMIN_COOKIE_SECURE", None) is False:
+            add("ERROR", "ADMIN_COOKIE_SECURE must not be False for deployment")
+        if bool(getattr(settings, "SAFE_GUARD_DOCS_URL", False)) and getattr(settings, "DOCS_COOKIE_SECURE", None) is False:
+            add("ERROR", "DOCS_COOKIE_SECURE must not be False for deployment")
+        if security_storage == "redis" or cache_backend == "redis":
+            try:
+                redis_url = urlparse(str(getattr(settings, "REDIS_URL", "")))
+                valid_redis_url = redis_url.scheme in {"redis", "rediss"} and bool(redis_url.hostname)
+            except ValueError:
+                valid_redis_url = False
+            if not valid_redis_url:
+                add("ERROR", "REDIS_URL must be a valid redis:// or rediss:// URL")
+
+    return findings
+
+
 def _main() -> None:
     parser = argparse.ArgumentParser(
         prog=Path(sys.argv[0]).name,
@@ -455,6 +539,10 @@ def _main() -> None:
         "repair-settings",
         help="recreate the project settings.py only when it is missing",
     )
+    check_command = commands.add_parser(
+        "check", help="check project settings; use --deploy for production safeguards"
+    )
+    check_command.add_argument("--deploy", action="store_true", help="fail on development-only production settings")
 
     apikey_command = commands.add_parser(
         "apikey", help="enable API-key authentication, add its model, and migrate"
@@ -464,6 +552,7 @@ def _main() -> None:
     migration = commands.add_parser("migration", help="generate and apply a migration from model changes")
     migration.add_argument("--message", "-m", default="schema update", help="migration description")
     migration.add_argument("--app", default=DEFAULT_APP, help=f"ASGI app import string (default: {DEFAULT_APP})")
+    migration.add_argument("--dry-run", action="store_true", help="preview schema changes without applying or writing a revision")
     migrate = commands.add_parser("migrate", help="apply pending migrations to the database")
     migrate.add_argument("--app", default=DEFAULT_APP, help=f"ASGI app import string (default: {DEFAULT_APP})")
     background_worker = commands.add_parser(
@@ -525,6 +614,25 @@ def _main() -> None:
 
     if args.command in {"run_test", "run_test_output", "test"} and find_spec("pytest") is None:
         parser.error("pytest is missing; reinstall lenApi or install it with `python -m pip install pytest`")
+
+    if args.command == "check":
+        if not (Path.cwd() / "lenora.py").is_file() or not (Path.cwd() / "settings.py").is_file():
+            parser.error("run `lenora.py check` from a project directory with lenora.py and settings.py")
+        try:
+            project_settings = import_module("settings")
+        except Exception as exc:
+            logger.error("Could not load settings.py (%s). Check the project settings locally.", type(exc).__name__)
+            raise SystemExit(2) from exc
+        findings = _deployment_config_findings(project_settings, deploy=args.deploy)
+        errors = 0
+        for level, message in findings:
+            print(f"{level}: {message}")
+            errors += level == "ERROR"
+        if errors:
+            print("Deployment configuration check failed." if args.deploy else "Configuration check failed.")
+            raise SystemExit(1)
+        print("Deployment configuration check passed." if args.deploy else "Configuration check passed.")
+        return
 
     if args.command == "run":
         project_settings = None
@@ -947,6 +1055,42 @@ def test_http_endpoint_is_registered_and_documented(method, path):
         return
 
     if app.mongodb is not None:
+        if args.command == "migration" and args.dry_run:
+            from .mongodb import MongoDocument
+
+            def document_models(base):
+                models = []
+                for document_model in base.__subclasses__():
+                    models.append(document_model)
+                    models.extend(document_models(document_model))
+                return models
+
+            expected_collections = {
+                document_model._collection_name()
+                for document_model in document_models(MongoDocument)
+            }
+            expected_collections.update({
+                project_object_name("admin_user"),
+                project_object_name("lenapi_admin_sessions"),
+                project_object_name("lenapi_security_store"),
+            })
+            existing_collections = set(app.mongodb.database.list_collection_names())
+            owned_collections = {
+                name for name in existing_collections
+                if namespace and name.startswith(f"{namespace}_")
+            }
+            missing_collections = expected_collections - existing_collections
+            orphaned_collections = owned_collections - expected_collections
+            print("MongoDB collection preview (dry run; nothing was changed):")
+            for name in sorted(missing_collections):
+                print(f"  CREATE {name}")
+            for name in sorted(orphaned_collections):
+                print(f"  ORPHAN (migration would request confirmation before dropping) {name}")
+            if not missing_collections and not orphaned_collections:
+                print("  No collection changes detected.")
+            import asyncio
+            asyncio.run(app.mongodb.aclose())
+            return
         if args.command == "background-worker":
             _run_registered_background_worker(module_name, app)
             return
@@ -1119,8 +1263,12 @@ def test_http_endpoint_is_registered_and_documented(method, path):
             "Reset local migration revisions and the project Alembic version table; application data was preserved."
         )
     if args.command in {"migration", "migrate"}:
-        confirm_project_orphans(orphaned_tables | owned_views, "database tables/views")
-        if orphaned_tables or owned_views:
+        if args.command == "migration" and args.dry_run:
+            for orphan_name in sorted(orphaned_tables | owned_views):
+                print(f"ORPHAN (requires confirmation on migration): {orphan_name}")
+        else:
+            confirm_project_orphans(orphaned_tables | owned_views, "database tables/views")
+        if (orphaned_tables or owned_views) and not (args.command == "migration" and args.dry_run):
             dialect = engine.dialect.name
             quote = engine.dialect.identifier_preparer.quote
             with engine.connect() as connection:
@@ -1234,6 +1382,37 @@ def test_http_endpoint_is_registered_and_documented(method, path):
                 ):
                     return False
         return True
+
+    if args.command == "migration" and args.dry_run:
+        with engine.connect() as connection:
+            differences = compare_metadata(
+                MigrationContext.configure(
+                    connection,
+                    opts={
+                        "compare_type": True,
+                        "include_object": include_migration_object,
+                        "version_table": version_table,
+                    },
+                ),
+                Model.metadata,
+            )
+        if differences:
+            print("Schema changes to review (dry run; nothing was applied):")
+            for difference in differences:
+                operation = str(difference[0]).replace("_", " ")
+                names = []
+                for item in difference[1:]:
+                    name = getattr(item, "name", None)
+                    if isinstance(name, str):
+                        names.append(name)
+                    elif isinstance(item, str):
+                        names.append(item)
+                suffix = " " + ".".join(names[-2:]) if names else ""
+                print(f"  - {operation}{suffix}")
+        else:
+            print("No schema changes detected; nothing was applied.")
+        engine.dispose()
+        return
 
     if args.command == "showmigrations":
         local_revisions = []
@@ -1425,7 +1604,7 @@ def test_http_endpoint_is_registered_and_documented(method, path):
                 "suitable server_default for a non-unique column."
             )
 
-        if existing_revisions:
+        if existing_revisions and not (args.command == "migration" and args.dry_run):
             with engine.connect() as connection:
                 database_tables = set(inspect(connection).get_table_names())
                 project_tables = {
@@ -1437,7 +1616,7 @@ def test_http_endpoint_is_registered_and_documented(method, path):
                 command.upgrade(config, script.get_current_head())
 
         # Adopt a matching pre-versioned SQLite schema without recreating data.
-        if existing_revisions and engine.dialect.name == "sqlite":
+        if existing_revisions and engine.dialect.name == "sqlite" and not (args.command == "migration" and args.dry_run):
             with engine.connect() as connection:
                 table_names = set(inspect(connection).get_table_names())
                 has_version = version_table in table_names

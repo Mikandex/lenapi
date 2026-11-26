@@ -17,6 +17,7 @@ LenAPI aims to reduce repetitive code and simplify common integrations, helping 
 - Validated public and private file uploads, middleware, throttling, and optional gzip compression.
 - An optional model admin console with explicit model/field allow-lists, per-model permissions, and CPU/RAM/process monitoring.
 - Independent generated projects that can run separately or be mounted under a path in a primary project.
+- Optional GraphQL and SOAP integrations, installed separately so REST-only projects keep the core lightweight.
 
 See the [LenAPI documentation](https://lenapi.site/) for setup guides and runnable examples.
 
@@ -66,6 +67,81 @@ auth_logger.warning("Login attempt rejected")
 ```
 
 LenApi prints `INFO` and higher by default. You can change the level or add your own handlers with Python's standard `logging` module.
+
+## Optional GraphQL and SOAP
+
+GraphQL and SOAP are optional integrations. Install only the protocol you use:
+
+```bash
+python -m pip install 'lenapi[graphql]'
+python -m pip install 'lenapi[soap]'
+```
+
+### GraphQL
+
+The GraphQL integration uses `graphql-core`. Define the schema with the
+re-exports in `lenapi.graphql`, then mount its router on a LenAPI app. The
+endpoint accepts JSON POST requests and query-only GET requests; mutations
+must use POST. By default, the current LenAPI `Request` is passed as the
+resolver context.
+
+```python
+from lenapi import LENAPI, graphql
+
+app = LENAPI()
+
+def resolve_greeting(_root, info, name="world"):
+    return f"Hello, {name}!"
+
+query = graphql.GraphQLObjectType(
+    "Query",
+    {
+        "greeting": graphql.GraphQLField(
+            graphql.GraphQLString,
+            args={"name": graphql.GraphQLArgument(graphql.GraphQLString)},
+            resolve=resolve_greeting,
+        )
+    },
+)
+schema = graphql.GraphQLSchema(query=query)
+graphql_api = graphql.GraphQLRouter(schema, path="/graphql")
+app.include_router(graphql_api.router)
+```
+
+POST `{"query":"{ greeting }"}` to `/graphql`. Use `context_value=` on
+`GraphQLRouter` to provide a custom
+sync/async resolver context, for example the authenticated user and request.
+Authentication can also be attached to the LenAPI router when mounting it.
+
+### SOAP 1.1
+
+The SOAP integration uses `defusedxml` to parse SOAP envelopes safely. Register
+operations with `SOAPService`, then include its router. `GET /soap?wsdl`
+returns a WSDL document generated from operation names and scalar annotations.
+This initial service supports SOAP 1.1 document/literal calls with scalar
+`str`, `int`, `float`, and `bool` arguments; use REST or GraphQL for richer
+schemas and more complex API interactions.
+
+```python
+from lenapi import LENAPI, soap
+
+app = LENAPI()
+service = soap.SOAPService(
+    "Calculator",
+    target_namespace="https://example.com/calculator",
+)
+
+@service.operation
+def add(left: int, right: int) -> int:
+    return left + right
+
+app.include_router(service.router(path="/soap"))
+```
+
+SOAP clients can retrieve the service description at `/soap?wsdl` and send
+SOAP 1.1 XML envelopes to `/soap`. Sync and async operation functions are
+supported. Keep authorization and business validation inside operation
+functions or protect the LenAPI router according to your application policy.
 
 ## WebSockets
 
@@ -1769,9 +1845,20 @@ DATABASE_URL = f"sqlite:///{BASE_DIR / 'lenapi.db'}"
 # MONGODB_DATABASE = "app_db"
 
 ACTIVATE_ASYNC = False
+
+# SQLAlchemy connection pool settings (SQLite, MySQL, and PostgreSQL only).
+# 0 closes physical connections when each request/session returns them to the pool.
+DATABASE_CONN_MAX_AGE = 0
+DATABASE_POOL_SIZE = 5
+DATABASE_MAX_OVERFLOW = 0
+DATABASE_POOL_TIMEOUT = 30
 ```
 
 LenAPI chooses the supported synchronous driver for a selected MySQL or PostgreSQL URL. Async access uses `aiosqlite` for SQLite; install `lenapi[async-mysql]` for MySQL or `lenapi[async-postgres]` for PostgreSQL. MongoDB uses its separate sync/async document API.
+
+`DATABASE_CONN_MAX_AGE` applies independently to the synchronous and asynchronous SQL connection pools. The default `0` closes a physical connection when the request or database session returns it to the pool; the next database use opens a fresh connection. A positive value, such as `300`, allows connections to be reused and recycles a connection once it reaches that age when it is checked out. It is an age limit, not an exact idle-time timer. In-memory SQLite keeps its connection and uses its dialect-selected pool so its database contents are not lost; the pool size settings are not applied to that special case. These options do not configure MongoDB connections.
+
+`DATABASE_POOL_SIZE` limits the number of retained connections per engine, while `DATABASE_MAX_OVERFLOW` allows a temporary number of additional concurrent connections. `DATABASE_POOL_TIMEOUT` is how many seconds a checkout waits for a connection before raising a pool timeout. Sync and async engines have separate pools, so account for both when setting database server connection limits. For example, a pool size of 5 with overflow 0 permits up to 5 concurrent connections for each engine in one application worker.
 
 ### MongoDB documents
 
@@ -1972,12 +2059,28 @@ class Enrollment(model.Model):
 
 Run the commands from the generated project root. Import application models before migration discovery, normally by importing them in `main.py`.
 
+Before deployment, run the configuration check from the project root:
+
+```bash
+python lenora.py check --deploy
+```
+
+It checks the production-sensitive settings and database URL scheme without printing credential values. It fails for unsafe settings such as `DEBUG=True`, a missing or weak secret, in-memory security storage, or a database type/URL mismatch. A warning about an in-memory cache means that cache entries are local to each process; use a shared backend when the app runs on multiple workers. The command validates configuration, but it does not prove that a remote database or Redis service is reachable.
+
 `migration` detects schema changes against imported model metadata, creates a new Alembic revision if needed, and applies pending revisions. It does not upgrade the database when there is no new revision. Use it during development after changing relational models:
 
 ```bash
 python lenora.py migration
 python lenora.py migration --message "add student phone"
 ```
+
+To review the schema diff without creating a revision, applying a migration, or dropping namespaced orphan tables, use:
+
+```bash
+python lenora.py migration --dry-run
+```
+
+The preview includes project-owned orphan tables/views and reports them as requiring confirmation. A normal `migration` still asks before dropping those objects. For MongoDB, the preview lists expected collections that are missing and project-owned orphan collections, without creating or dropping anything.
 
 An existing unversioned SQLite database is adopted only when its schema matches the migration history; adoption preserves its data.
 
@@ -2013,7 +2116,7 @@ python lenora.py repair-migrations
 python lenora.py delete_migrations
 ```
 
-For MongoDB, `migration` and `migrate` initialize missing framework and imported document collections; they do not create Alembic revisions or migrate document fields. `showmigrations` reports that MongoDB has no Alembic revisions; `repair-migrations` and `clear_migrations` are SQL-only; `delete_migrations` drops all collections after confirmation.
+For MongoDB, `migration` and `migrate` initialize missing framework and imported document collections; they do not create Alembic revisions or migrate document fields. `migration --dry-run` lists collections that would be created and project-owned orphan collections that would need confirmation before removal. `showmigrations` reports that MongoDB has no Alembic revisions; `repair-migrations` and `clear_migrations` are SQL-only; `delete_migrations` drops all collections after confirmation.
 
 Inside a request, models provide these query helpers:
 
@@ -2104,6 +2207,32 @@ has_python_students_async = await Student.afilter(course="Python").exists()
 ```
 
 `Student.get(...)` builds a single-row lookup; call `.get()` for the model instance or `.exists()` for a boolean. The async single-row counterpart is `await Student.aget(...)`, and its existence check is `await Student.aget(...).exists()`. Multiple matches are an error rather than an arbitrary row selection. `Student.get("field", ...).get(...)` selects one or more columns; one selected column returns a scalar and multiple columns return a mapping. This is a query projection, not a uniqueness constraint. To make the database reject duplicates, declare `unique=True` on the field.
+
+### Model signals and commit callbacks
+
+Connect lifecycle receivers to any `model.Model` subclass or `MongoDocument`. The sender filter is the model class; omit it to receive that signal for all models. Receivers may be synchronous or asynchronous. Async CRUD awaits async receivers automatically.
+
+```python
+from lenapi import signals, transaction
+from app.models import AcademyUser, CreditLedger
+
+@signals.post_save.connect(sender=AcademyUser)
+def grant_signup_credits(sender, instance, created, **kwargs):
+    if created:
+        CreditLedger.create(
+            user_id=instance.id,
+            amount=100,
+            reason="signup_bonus",
+        )
+
+with transaction.atomic(app.database):
+    user = AcademyUser.create(email="ada@example.com")
+    transaction.on_commit(send_welcome_email, user.email)
+```
+
+LenAPI provides `pre_save`, `post_save`, `pre_delete`, and `post_delete`. Save receivers receive `instance`, `created`, `using`, and `update_fields`; delete receivers receive `instance` and `using`. Extra values are available through `**kwargs`. A `post_save` receiver inside `transaction.atomic(...)` runs after the row is flushed but before the outer commit, so database writes made by that receiver share the transaction. Use `transaction.on_commit(callback, *args, **kwargs)` for effects that should wait for a successful commit, such as scheduling an email. A rollback discards callbacks registered in that block; callbacks from nested atomic blocks wait for the outer commit. Outside an atomic block, `on_commit` runs immediately.
+
+Async receivers work with async CRUD, and async `on_commit` callbacks are awaited after `async with transaction.atomic(app.async_database)` commits. Use synchronous receivers and callbacks with synchronous atomic blocks. Receiver exceptions propagate; inside an atomic block they roll back the transaction. Instance and queryset row deletes emit delete signals. `Model.all().delete()` drops the table and does not emit row signals.
 
 ### Fetch related records
 

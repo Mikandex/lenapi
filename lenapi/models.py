@@ -18,6 +18,7 @@ from sqlalchemy import event
 
 from .response import HTTPException
 from .project import project_object_name
+from .signals import post_delete, post_save, pre_delete, pre_save
 
 
 _current_session: ContextVar[Any | None] = ContextVar("lenapi_current_session", default=None)
@@ -186,8 +187,19 @@ class _QueryResults(_ResultList):
         if any(not isinstance(row, self.model) for row in self):
             raise ValueError("Delete model results, not projected values")
         for row in self:
+            pre_delete.send(
+                sender=type(row), instance=row, using=session.bind
+            )
+        for row in self:
             session.delete(row)
-        session.commit()
+        if _current_atomic_session.get() is session:
+            session.flush()
+        else:
+            session.commit()
+        for row in self:
+            post_delete.send(
+                sender=type(row), instance=row, using=session.bind
+            )
         return len(self)
 
 
@@ -470,16 +482,37 @@ class _QuerySet:
         if self._limit is not None or self._offset:
             raise ValueError("Cannot delete a paginated query; remove limit and offset first")
         session = _session()
-        statement = delete(self.model)
         conditions = (
             [self._column(field).ilike(f"%{value}%") for field, value in self.filters.items()]
             if self.search or self.search_any else self._filter_conditions()
         )
+        row_statement = select(self.model)
+        if conditions:
+            row_statement = row_statement.where(
+                or_(*conditions) if self.search_any else and_(*conditions)
+            )
+        rows = session.scalars(row_statement).all()
+        for row in rows:
+            pre_delete.send(sender=type(row), instance=row, using=session.bind)
+        statement = delete(self.model)
         if conditions:
             statement = statement.where(or_(*conditions) if self.search_any else and_(*conditions))
-        result = session.execute(statement)
-        session.commit()
-        return result.rowcount or 0
+        try:
+            result = session.execute(statement)
+            if _current_atomic_session.get() is session:
+                session.flush()
+            else:
+                session.commit()
+        except IntegrityError as exc:
+            if _current_atomic_session.get() is not session:
+                session.rollback()
+            raise HTTPException(409, "Cannot delete records; protected records still reference them") from exc
+        deleted_count = result.rowcount
+        if deleted_count is None or deleted_count < 0:
+            deleted_count = len(rows)
+        for row in rows[:deleted_count]:
+            post_delete.send(sender=type(row), instance=row, using=session.bind)
+        return deleted_count
 
     def value(self, field: str | None = None):
         rows = self.all()
@@ -559,20 +592,40 @@ class _AsyncQuerySet(_QuerySet):
         if self._limit is not None or self._offset:
             raise ValueError("Cannot delete a paginated query; remove limit and offset first")
         active_session = _async_session(session)
-        statement = delete(self.model)
         conditions = (
             [self._column(field).ilike(f"%{value}%") for field, value in self.filters.items()]
             if self.search else self._filter_conditions()
         )
+        row_statement = select(self.model)
+        if conditions:
+            row_statement = row_statement.where(and_(*conditions))
+        rows_result = await active_session.execute(row_statement)
+        rows = rows_result.scalars().all()
+        for row in rows:
+            await pre_delete.asend(
+                sender=type(row), instance=row, using=active_session.bind
+            )
+        statement = delete(self.model)
         if conditions:
             statement = statement.where(and_(*conditions))
         try:
             result = await active_session.execute(statement)
-            await active_session.commit()
+            if _current_atomic_session.get() is active_session:
+                await active_session.flush()
+            else:
+                await active_session.commit()
         except IntegrityError as exc:
-            await active_session.rollback()
+            if _current_atomic_session.get() is not active_session:
+                await active_session.rollback()
             raise HTTPException(409, "Cannot delete records; protected records still reference them") from exc
-        return result.rowcount or 0
+        deleted_count = result.rowcount
+        if deleted_count is None or deleted_count < 0:
+            deleted_count = len(rows)
+        for row in rows[:deleted_count]:
+            await post_delete.asend(
+                sender=type(row), instance=row, using=active_session.bind
+            )
+        return deleted_count
 
 
 class _AsyncSingleQuery(_AsyncQuerySet):
@@ -663,9 +716,7 @@ class _SingleQuery(_QuerySet):
             return False
         if not isinstance(instance, self.model):
             raise ValueError("Delete a model lookup, not a projected-column lookup")
-        session.delete(instance)
-        session.commit()
-        return True
+        return instance.delete()
 
     def delet(self) -> bool:
         """Alias for delete(), preserving the shorter spelling."""
@@ -964,15 +1015,25 @@ class _AsyncDeleteDescriptor:
             active_session = _async_session(session)
             if not inspect(instance).persistent:
                 return False
+            await pre_delete.asend(
+                sender=type(instance), instance=instance, using=active_session.bind
+            )
             await active_session.delete(instance)
             try:
-                await active_session.commit()
+                if _current_atomic_session.get() is active_session:
+                    await active_session.flush()
+                else:
+                    await active_session.commit()
             except IntegrityError as exc:
-                await active_session.rollback()
+                if _current_atomic_session.get() is not active_session:
+                    await active_session.rollback()
                 raise HTTPException(
                     409,
                     f"Cannot delete {owner.__name__}; protected records still reference it",
                 ) from exc
+            await post_delete.asend(
+                sender=type(instance), instance=instance, using=active_session.bind
+            )
             return True
         return delete_instance
 
@@ -1262,6 +1323,14 @@ class Model(DeclarativeBase):
         session = _session()
         mapper = inspect(type(self))
         state = inspect(self)
+        created = state.identity is None and not state.persistent
+        pre_save.send(
+            sender=type(self),
+            instance=self,
+            created=created,
+            using=session.bind,
+            update_fields=None,
+        )
         identity = state.identity
         primary_key = mapper.primary_key[0]
         current_id = identity[0] if identity else getattr(self, primary_key.key, None)
@@ -1293,6 +1362,13 @@ class Model(DeclarativeBase):
             if _current_atomic_session.get() is not session:
                 session.rollback()
             raise HTTPException(409, "Duplicate or conflicting data") from exc
+        post_save.send(
+            sender=type(self),
+            instance=self,
+            created=created,
+            using=session.bind,
+            update_fields=None,
+        )
         return self
 
     async def asave(self, *, session=None):
@@ -1301,6 +1377,14 @@ class Model(DeclarativeBase):
         active_session = _async_session(session)
         mapper = inspect(type(self))
         state = inspect(self)
+        created = state.identity is None and not state.persistent
+        await pre_save.asend(
+            sender=type(self),
+            instance=self,
+            created=created,
+            using=active_session.bind,
+            update_fields=None,
+        )
         identity = state.identity
         primary_key = mapper.primary_key[0]
         current_id = identity[0] if identity else getattr(self, primary_key.key, None)
@@ -1332,6 +1416,13 @@ class Model(DeclarativeBase):
             if _current_atomic_session.get() is not active_session:
                 await active_session.rollback()
             raise HTTPException(409, "Duplicate or conflicting data") from exc
+        await post_save.asend(
+            sender=type(self),
+            instance=self,
+            created=created,
+            using=active_session.bind,
+            update_fields=None,
+        )
         return self
 
     def delete(self) -> bool:
@@ -1341,15 +1432,21 @@ class Model(DeclarativeBase):
         session = _session()
         if not sqlalchemy_inspect(self).persistent:
             return False
+        pre_delete.send(sender=type(self), instance=self, using=session.bind)
         session.delete(self)
         try:
-            session.commit()
+            if _current_atomic_session.get() is session:
+                session.flush()
+            else:
+                session.commit()
         except IntegrityError as exc:
-            session.rollback()
+            if _current_atomic_session.get() is not session:
+                session.rollback()
             raise HTTPException(
                 409,
                 f"Cannot delete {self.__class__.__name__}; protected records still reference it",
             ) from exc
+        post_delete.send(sender=type(self), instance=self, using=session.bind)
         return True
 
     def delet(self) -> bool:

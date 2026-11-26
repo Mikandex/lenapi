@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 from .project import project_object_name
+from .signals import post_delete, post_save, pre_delete, pre_save
 
 
 class MultipleDocumentsFound(LookupError):
@@ -185,6 +186,11 @@ class MongoDocument(BaseModel):
     def save(self):
         """Insert this document, or update its existing document by ``id``."""
         collection = type(self)._database().collection(type(self)._collection_name())
+        created = self.id is None
+        pre_save.send(
+            sender=type(self), instance=self, created=created,
+            using=type(self)._collection_name(), update_fields=None,
+        )
         values = self._as_document()
         if self.id is None:
             result = collection.insert_one(values)
@@ -192,11 +198,20 @@ class MongoDocument(BaseModel):
         else:
             values.pop("_id", None)
             collection.update_one({"_id": _object_id(self.id)}, {"$set": values}, upsert=True)
+        post_save.send(
+            sender=type(self), instance=self, created=created,
+            using=type(self)._collection_name(), update_fields=None,
+        )
         return self
 
     async def asave(self):
         """Async insert or update."""
         collection = type(self)._database().acollection(type(self)._collection_name())
+        created = self.id is None
+        await pre_save.asend(
+            sender=type(self), instance=self, created=created,
+            using=type(self)._collection_name(), update_fields=None,
+        )
         values = self._as_document()
         if self.id is None:
             result = await collection.insert_one(values)
@@ -204,6 +219,10 @@ class MongoDocument(BaseModel):
         else:
             values.pop("_id", None)
             await collection.update_one({"_id": _object_id(self.id)}, {"$set": values}, upsert=True)
+        await post_save.asend(
+            sender=type(self), instance=self, created=created,
+            using=type(self)._collection_name(), update_fields=None,
+        )
         return self
 
     @classmethod
@@ -273,19 +292,35 @@ class MongoDocument(BaseModel):
         """Delete this persisted document; return whether one was removed."""
         if self.id is None:
             return False
+        pre_delete.send(
+            sender=type(self), instance=self, using=type(self)._collection_name()
+        )
         result = type(self)._database().collection(type(self)._collection_name()).delete_one(
             {"_id": _object_id(self.id)}
         )
-        return result.deleted_count == 1
+        deleted = result.deleted_count == 1
+        if deleted:
+            post_delete.send(
+                sender=type(self), instance=self, using=type(self)._collection_name()
+            )
+        return deleted
 
     async def adelete(self) -> bool:
         """Async form of ``delete``."""
         if self.id is None:
             return False
+        await pre_delete.asend(
+            sender=type(self), instance=self, using=type(self)._collection_name()
+        )
         result = await type(self)._database().acollection(type(self)._collection_name()).delete_one(
             {"_id": _object_id(self.id)}
         )
-        return result.deleted_count == 1
+        deleted = result.deleted_count == 1
+        if deleted:
+            await post_delete.asend(
+                sender=type(self), instance=self, using=type(self)._collection_name()
+            )
+        return deleted
 
     @classmethod
     def ensure_index(cls, keys, **options):

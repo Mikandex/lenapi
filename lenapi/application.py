@@ -1384,6 +1384,12 @@ class LENAPI(Application):
             database_type = str(getattr(project_settings, "DATABASE_TYPE", "sqlite")).lower()
             database_url = getattr(project_settings, "DATABASE_URL", None)
             activate_async = bool(getattr(project_settings, "ACTIVATE_ASYNC", True))
+            database_pool_options = {
+                "connection_max_age": getattr(project_settings, "DATABASE_CONN_MAX_AGE", 0),
+                "pool_size": getattr(project_settings, "DATABASE_POOL_SIZE", 5),
+                "max_overflow": getattr(project_settings, "DATABASE_MAX_OVERFLOW", 0),
+                "pool_timeout": getattr(project_settings, "DATABASE_POOL_TIMEOUT", 30),
+            }
 
             if database_type not in {"sqlite", "mysql", "postgres", "postgresql", "mongodb"}:
                 raise ValueError(
@@ -1414,7 +1420,10 @@ class LENAPI(Application):
                             f"DATABASE_URL uses '{backend}', "
                             f"but DATABASE_TYPE is '{database_type}'"
                         )
-                    configured_database = Database(sync_url.render_as_string(hide_password=False))
+                    configured_database = Database(
+                        sync_url.render_as_string(hide_password=False),
+                        **database_pool_options,
+                    )
                     if configured_async_database is None and activate_async:
                         async_drivers = {
                             "sqlite": "sqlite+aiosqlite",
@@ -1425,7 +1434,10 @@ class LENAPI(Application):
                             drivername=async_drivers[expected]
                         )
                         try:
-                            configured_async_database = AsyncDatabase(async_url.render_as_string(hide_password=False))
+                            configured_async_database = AsyncDatabase(
+                                async_url.render_as_string(hide_password=False),
+                                **database_pool_options,
+                            )
                         except (ImportError, ModuleNotFoundError) as exc:
                             extras = {
                                 "mysql": "async-mysql",
