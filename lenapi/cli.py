@@ -123,9 +123,8 @@ TOKEN = {
 
 from lenapi_bootstrap import create_app
 
-# Keep app creation before imports from app.models or routers. This configures
-# the project namespace for direct ``uvicorn main:app`` startup.
-app = create_app(__file__, __package__)
+# LenAPI discovers this project's settings and namespace before loading models.
+app = create_app()
 
 
 @app.get("/")

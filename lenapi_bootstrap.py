@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import os
 import re
 import sys
@@ -53,13 +54,26 @@ def configure_project(source_file: str, package: str | None = None):
     return settings
 
 
-def create_app(source_file: str, package: str | None = None):
+def create_app(source_file: str | None = None, package: str | None = None):
     """Create a configured app and import project models under its namespace.
 
-    Call this before importing application routers or models. Generated
-    ``main.py`` does so at module import time, which lets Uvicorn load
+    Generated projects can call this without arguments from ``main.py``; the
+    framework infers that module's path and package. Explicit arguments remain
+    supported for applications that create the app from another module. Call
+    this before importing application routers or models so Uvicorn can load
     ``main:app`` directly without the ``lenora`` launcher.
     """
+    if source_file is None:
+        caller = inspect.currentframe().f_back
+        if caller is None or not caller.f_globals.get("__file__"):
+            raise RuntimeError(
+                "create_app() could not locate the calling project module; "
+                "pass its __file__ and __package__ explicitly"
+            )
+        source_file = caller.f_globals["__file__"]
+        if package is None:
+            package = caller.f_globals.get("__package__")
+
     settings = configure_project(source_file, package)
     model_module = f"{package}.app.models" if package else "app.models"
     importlib.import_module(model_module)

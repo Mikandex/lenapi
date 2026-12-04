@@ -555,7 +555,7 @@ python lenora.py run
 
 Use the installed `lenora` command to create the first project; `python lenora.py ...` commands are available after entering the generated project. The server listens on `127.0.0.1:8009` by default. The generated application contains `app/models.py`, `app/schemas.py`, `settings.py`, `main.py`, a `tests/` package, a project-local CLI launcher, `alembic.ini`, and a `migrations/` folder. The default `User` model and authentication implementation live in the framework. The initial migration includes the framework's `User` table automatically. `LENAPI()` sets up `app.authenticator` from `settings.AUTHENTICATION`, but route protection is opt-in: pass an authenticator to `LENAPI(auth=...)`, `Router(auth=...)`, or a route's `auth=` parameter. This keeps login and registration routes public unless you protect them too. The framework repository contains the installable `lenapi` package; create an application scaffold separately with `lenora startproject`.
 
-Generated `main.py` creates the configured application before importing project models or routers. This order sets `PROJECT_NAMESPACE` before SQLAlchemy declares model tables and lets you run the generated app directly with Uvicorn, for example `uvicorn main:app --host 0.0.0.0 --port 8010`. Keep `create_app(__file__, __package__)` above imports that load `app.models`; otherwise Uvicorn may load unprefixed table names that do not match the namespaced tables created by migrations.
+Generated `main.py` calls the framework's `create_app()` before importing project models or routers. LenAPI discovers the calling project module, loads its settings, and sets `PROJECT_NAMESPACE` before SQLAlchemy declares model tables. The generated app can run directly with Uvicorn, for example `uvicorn main:app --host 0.0.0.0 --port 8010`.
 
 If `settings.py` is accidentally deleted, run `python lenora.py repair-settings` from the project directory. It recreates the generated defaults only when the file is missing and refuses to overwrite an existing settings file. The recreated file gets fresh `SECRET_KEY` and `API_KEY` values; review it before starting the app. The old `SECRET_KEY` cannot be recovered, so tokens signed with that key will no longer validate.
 
@@ -1121,9 +1121,9 @@ For example, a custom model with `email` and a hashed `password` can sign in usi
 
 ```python
 from lenapi_bootstrap import create_app
-from lenapi import Depends, authentication
 
-app = create_app(__file__, __package__)
+app = create_app()
+from lenapi import Depends, authentication
 from app.models import Customer
 auth = authentication(
     "jwt",
