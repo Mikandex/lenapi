@@ -82,6 +82,39 @@ def multipart_image():
     return boundary, body
 
 
+def test_bound_upload_uses_field_directory_and_explicit_override(tmp_path):
+    from lenapi import ImageField
+    import pytest
+
+    class BoundUploadStudent(Model):
+        profile_image = ImageField(upload_to="profile/images", nullable=True)
+
+    app = make_app(tmp_path)
+
+    @app.post("/default")
+    async def default(image: UploadFile = File(field=BoundUploadStudent.profile_image)):
+        return {"filename": await image.save()}
+
+    @app.post("/override")
+    async def override(image: UploadFile = File(field=BoundUploadStudent.profile_image)):
+        return {"filename": await image.save("files")}
+
+    @app.post("/root")
+    async def root(image: UploadFile = File(field=BoundUploadStudent.profile_image)):
+        return {"filename": await image.save("")}
+
+    boundary, body = multipart_image()
+    headers = [(b"content-type", f"multipart/form-data; boundary={boundary}".encode())]
+    for route, directory in (("/default", "profile/images"), ("/override", "files"), ("/root", "")):
+        status, _, result = asgi_request(app, route, method="POST", body=body, headers=headers)
+        assert status == 200
+        filename = json.loads(result)["filename"]
+        assert (tmp_path / directory / filename).read_bytes() == PNG_BYTES
+    with pytest.raises(TypeError, match="ImageField"):
+        File(field=AsyncTestRecord.name)
+    app.database.close()
+
+
 def test_upload_saves_image_and_media_url_serves_it(tmp_path):
     app = make_app(tmp_path)
     boundary, body = multipart_image()

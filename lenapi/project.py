@@ -10,11 +10,28 @@ from __future__ import annotations
 import os
 import re
 import hashlib
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_active_namespace: ContextVar[str | None] = ContextVar("lenapi_project_namespace", default=None)
+
+
+@contextmanager
+def project_namespace_context(namespace: str):
+    """Keep a mounted application's namespace local to its request."""
+    token = _active_namespace.set(namespace)
+    try:
+        yield
+    finally:
+        _active_namespace.reset(token)
 
 
 def project_namespace() -> str:
     """Return the validated namespace configured by a project launcher."""
-    value = os.environ.get("LENAPI_PROJECT_NAMESPACE", "").strip().lower()
+    value = _active_namespace.get()
+    if value is None:
+        value = os.environ.get("LENAPI_PROJECT_NAMESPACE", "")
+    value = value.strip().lower()
     if not value:
         return ""
     if not re.fullmatch(r"[a-z][a-z0-9_]{0,29}", value):

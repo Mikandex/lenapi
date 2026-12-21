@@ -9,8 +9,12 @@ import math
 import re
 import uuid
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, Date, DateTime, Float, ForeignKey, Integer, Interval, JSON, MetaData, Numeric, String, Table, Text, Time, Uuid, UniqueConstraint, and_, delete, false, func, inspect, or_, select, text
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy import cast
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, MappedColumn, Mapper, backref, declared_attr, mapped_column, object_session, relationship, selectinload
 from sqlalchemy.sql.elements import False_, True_
@@ -33,7 +37,7 @@ class Aggregate:
     """Description of a SQL aggregate to be used with Model.aggregate()."""
 
     def __init__(self, function: str, field: str = "*"):
-        if function not in {"count", "sum", "min", "max", "avg"}:
+        if function not in {"count", "sum", "min", "max", "avg", "stddev", "variance"}:
             raise ValueError(f"Unsupported aggregate '{function}'")
         self.function = function
         self.field = field
@@ -57,6 +61,47 @@ def Max(field: str) -> Aggregate:
 
 def Avg(field: str) -> Aggregate:
     return Aggregate("avg", field)
+
+
+def StdDev(field: str) -> Aggregate:
+    """Population standard deviation of non-null values."""
+    return Aggregate("stddev", field)
+
+
+def Variance(field: str) -> Aggregate:
+    """Population variance of non-null values."""
+    return Aggregate("variance", field)
+
+
+class _PopulationVariance(FunctionElement):
+    type = Float()
+    inherit_cache = True
+
+
+@compiles(_PopulationVariance)
+def _compile_population_variance(element, compiler, **kwargs):
+    return "var_pop(" + compiler.process(list(element.clauses)[0], **kwargs) + ")"
+
+
+@compiles(_PopulationVariance, "sqlite")
+def _compile_sqlite_population_variance(element, compiler, **kwargs):
+    # SQLite has no built-in variance aggregate. Shift by a table-wide reference
+    # before taking moments to reduce cancellation for large, close values.
+    column = list(element.clauses)[0]
+    reference = select(func.min(column)).correlate(None).scalar_subquery()
+    value = cast(column - reference, Float)
+    expression = func.avg(value * value) - func.avg(value) * func.avg(value)
+    return "(" + compiler.process(expression, **kwargs) + ")"
+
+
+def _convert_statistical_aggregates(row, aggregates):
+    result = dict(row)
+    for name, aggregate in aggregates.items():
+        if aggregate.function in {"stddev", "variance"} and result[name] is not None:
+            # Floating-point rounding can produce a tiny negative variance.
+            variance = max(0.0, float(result[name]))
+            result[name] = math.sqrt(variance) if aggregate.function == "stddev" else variance
+    return result
 
 CASCADE = "CASCADE"
 SET_NULL = "SET_NULL"
@@ -344,11 +389,17 @@ class _QuerySet:
         selections = list(group_columns)
         for name, aggregate in aggregates.items():
             if not isinstance(aggregate, Aggregate):
-                raise TypeError(f"Aggregate '{name}' must use Count(), Sum(), Min(), Max(), or Avg()")
-            expression = (
-                func.count() if aggregate.function == "count" and aggregate.field == "*"
-                else getattr(func, aggregate.function)(self._column(aggregate.field))
-            )
+                raise TypeError(f"Aggregate '{name}' must use Count(), Sum(), Min(), Max(), Avg(), StdDev(), or Variance()")
+            if aggregate.function in {"stddev", "variance"}:
+                column = self._column(aggregate.field)
+                if not isinstance(column.property.columns[0].type, (Integer, Numeric, Float)):
+                    raise ValueError(f"Statistical aggregate '{name}' requires a numeric field")
+                expression = _PopulationVariance(column)
+            else:
+                expression = (
+                    func.count() if aggregate.function == "count" and aggregate.field == "*"
+                    else getattr(func, aggregate.function)(self._column(aggregate.field))
+                )
             selections.append(expression.label(name))
         statement = select(*selections).select_from(self.model)
         if self.search or self.search_any:
@@ -371,9 +422,9 @@ class _QuerySet:
         """Return aggregate values, or one dictionary per group when grouped."""
         result = _session().execute(self._aggregate_statement(group_by, aggregates))
         if group_by is not None:
-            return [dict(row._mapping) for row in result]
+            return [_convert_statistical_aggregates(row._mapping, aggregates) for row in result]
         row = result.mappings().one()
-        return dict(row)
+        return _convert_statistical_aggregates(row, aggregates)
 
     def count(self, field: str = "*") -> int:
         """Count rows matching this query."""
@@ -560,9 +611,9 @@ class _AsyncQuerySet(_QuerySet):
     async def aggregate(self, *, group_by=None, session=None, **aggregates):
         result = await _async_session(session).execute(self._aggregate_statement(group_by, aggregates))
         if group_by is not None:
-            return [dict(row._mapping) for row in result]
+            return [_convert_statistical_aggregates(row._mapping, aggregates) for row in result]
         row = result.mappings().one()
-        return dict(row)
+        return _convert_statistical_aggregates(row, aggregates)
 
     async def count(self, field: str = "*", *, session=None) -> int:
         values = await self.aggregate(count=Count(field), session=session)
@@ -1317,6 +1368,11 @@ class Model(DeclarativeBase):
         """Build a full-table query; calling delete() on it drops the table."""
         return _TableQuery(cls, limit=limit, offset=offset)
 
+    @classmethod
+    def aall(cls, *, limit=None, offset=0):
+        """Build an async full-table query; execute with await query.all()."""
+        return _AsyncQuerySet(cls, limit=limit, offset=offset)
+
     def save(self):
         """Insert or update this model instance and refresh it."""
         _validate_instance(self)
@@ -1700,7 +1756,7 @@ def IPField(max_length: int = 45, **kwargs):
     return _field(String(max_length), info=info, **kwargs)
 
 
-def PhoneField(max_length: int = 18, **kwargs):
+def PhoneField(max_length: int = 18, *, countries: list[str] | None = None, **kwargs):
     """Declare a string phone column accepting international or local numbers.
 
     International values begin with ``+`` and a country code. Local values may
@@ -1709,13 +1765,23 @@ def PhoneField(max_length: int = 18, **kwargs):
     """
     info = dict(kwargs.pop("info", {}) or {})
     info["lenapi_validation"] = "phone"
+    if countries is not None:
+        if not isinstance(countries, (list, tuple, set)) or not countries or any(
+            not isinstance(code, str) or re.fullmatch(r"\+[1-9][0-9]{0,2}", code) is None
+            for code in countries
+        ):
+            raise ValueError("countries must contain international calling codes such as '+234'")
+        info["lenapi_phone_countries"] = sorted(set(countries))
     return _field(String(max_length), info=info, **kwargs)
 
 
-def URLField(max_length: int = 2048, **kwargs):
-    """Declare a URL string accepting http(s) URLs or www-prefixed URLs."""
+def URLField(max_length: int = 2048, *, secured: bool = False, **kwargs):
+    """Accept HTTP(S) or www URLs; secured=True requires an explicit HTTPS scheme."""
+    if not isinstance(secured, bool):
+        raise TypeError("secured must be a boolean")
     info = dict(kwargs.pop("info", {}) or {})
     info["lenapi_validation"] = "url"
+    info["lenapi_url_secured"] = secured
     return _field(String(max_length), info=info, **kwargs)
 
 
@@ -1776,7 +1842,34 @@ def DateTimeField(**kwargs):
 
 
 def DateField(**kwargs):
-    _auto_add_now(kwargs, lambda: datetime.now(timezone.utc).date())
+    """Declare a date, optionally using a named timezone for automatic dates."""
+    zone_name = kwargs.pop("timezone", "UTC")
+    if not isinstance(zone_name, str):
+        raise TypeError("timezone must be an IANA timezone name")
+    try:
+        zone = ZoneInfo(zone_name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"Unknown timezone: {zone_name}") from exc
+
+    add_now = kwargs.pop("auto_now_add", None)
+    update_now = kwargs.pop("auto_now", False)
+    for name, value in (("auto_now_add", add_now), ("auto_now", update_now)):
+        if value is not None and not isinstance(value, bool):
+            raise TypeError(f"{name} must be a boolean")
+    if add_now is not None and "auto_add_now" in kwargs:
+        raise ValueError("Use either auto_now_add or auto_add_now")
+    if update_now and (add_now or kwargs.get("auto_add_now")):
+        raise ValueError("auto_now cannot be combined with auto_now_add or auto_add_now")
+    today = lambda: datetime.now(zone).date()
+    if update_now:
+        if any(key in kwargs for key in ("default", "server_default", "onupdate")):
+            raise ValueError("auto_now cannot be combined with default, server_default or onupdate")
+        kwargs["default"] = today
+        kwargs["onupdate"] = today
+    else:
+        if add_now is not None:
+            kwargs["auto_add_now"] = add_now
+        _auto_add_now(kwargs, today)
     return _field(Date, **kwargs)
 
 
@@ -1809,6 +1902,59 @@ def _validation_error(column, rule: str, default_message: str):
     return messages.get(rule, default_message)
 
 
+def _valid_email_address(value) -> bool:
+    """Require a dot-atom local part and a domain with a public-style suffix."""
+    if not isinstance(value, str) or len(value) > 254 or value.count("@") != 1:
+        return False
+    local, domain = value.rsplit("@", 1)
+    if not local or len(local.encode("utf-8")) > 64:
+        return False
+    if not re.fullmatch(r"[\w!#$%&'*+/=?^\x60{|}~-]+(?:\.[\w!#$%&'*+/=?^\x60{|}~-]+)*", local):
+        return False
+    try:
+        domain = domain.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    labels = domain.split(".")
+    if len(domain) > 253 or len(labels) < 2:
+        return False
+    if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+        return False
+    return re.fullmatch(r"(?:[a-z]{2,63}|xn--[a-z0-9-]+)", labels[-1]) is not None
+
+
+def _valid_url(value) -> bool:
+    """Accept HTTP(S) or www URLs with a valid host, or explicit local/IP hosts."""
+    if not isinstance(value, str) or not value or any(
+        char.isspace() or ord(char) < 32 or char == "\\" for char in value
+    ):
+        return False
+    lowered = value.lower()
+    if lowered.startswith("www."):
+        candidate = f"https://{value}"
+    elif lowered.startswith(("http://", "https://")):
+        candidate = value
+    else:
+        return False
+    try:
+        parsed = urlsplit(candidate)
+        host = parsed.hostname
+        parsed.port  # Validate port syntax and range.
+        if not host:
+            return False
+        if host.lower() == "localhost":
+            return True
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            if host.lower().startswith("www."):
+                host = host[4:]
+            return _valid_email_address(f"x@{host}")
+    except ValueError:
+        return False
+
+
 def _validate_instance(instance):
     for column in instance.__table__.columns:
         rule = column.info.get("lenapi_validation")
@@ -1817,15 +1963,22 @@ def _validate_instance(instance):
             continue
         message = None
         if rule == "email":
-            valid = isinstance(value, str) and re.fullmatch(r"[^\s@]+@[^\s@]+", value) is not None
+            valid = _valid_email_address(value)
             message = _validation_error(column, rule, "Enter a valid email address")
         elif rule == "phone":
             valid = isinstance(value, str) and re.fullmatch(
                 r"(?:\+[1-9][0-9]{0,16}|0[0-9]{7,17})", value
             ) is not None
+            countries = column.info.get("lenapi_phone_countries")
+            if countries:
+                valid = (
+                    valid and re.fullmatch(r"\+[1-9][0-9]{6,14}", value) is not None
+                    and any(value.startswith(code) and len(value) > len(code) for code in countries)
+                )
             message = _validation_error(
                 column,
                 rule,
+                "Enter a phone number with an allowed country code" if countries else
                 "Enter a phone number with +country code or a local number starting with 0 (up to 18 digits)",
             )
         elif rule == "ip":
@@ -1836,21 +1989,13 @@ def _validate_instance(instance):
                 valid = False
             message = _validation_error(column, rule, "Enter a valid IPv4 or IPv6 address")
         elif rule == "url":
-            valid = False
-            if isinstance(value, str) and value and not any(char.isspace() for char in value):
-                lowered = value.lower()
-                if lowered.startswith("www."):
-                    candidate = f"https://{value}"
-                elif lowered.startswith(("http://", "https://")):
-                    candidate = value
-                else:
-                    candidate = ""
-                try:
-                    parsed = urlsplit(candidate)
-                    valid = parsed.scheme in {"http", "https"} and bool(parsed.hostname)
-                except ValueError:
-                    valid = False
-            message = _validation_error(column, rule, "Enter a valid http, https, or www URL")
+            valid = _valid_url(value)
+            secured = column.info.get("lenapi_url_secured")
+            if secured:
+                valid = valid and value.lower().startswith("https://")
+            message = _validation_error(
+                column, rule, "Enter a valid HTTPS URL" if secured else "Enter a valid http, https, or www URL"
+            )
         elif rule == "uuid":
             try:
                 normalized = value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
@@ -2135,7 +2280,7 @@ SECURITY_STORE_TABLE = Table(
     Model.metadata,
     Column("key", String(64), primary_key=True),
     Column("value", Text, nullable=True),
-    Column("expires_at", Float, nullable=True),
+    Column("expires_at", Float, nullable=True, index=True),
 )
 
 # Maps stable external provider subjects to framework users for SocialAuth.

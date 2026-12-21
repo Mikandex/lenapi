@@ -275,3 +275,98 @@ def test_mount_allows_prefix_to_differ_from_project_name():
     child.project_name = "games"
     root.mount("/gamer", child)
     assert root._mounted_apps["/gamer"] is child
+
+
+def test_generated_lenapi_apps_mount_with_independent_settings(tmp_path):
+    env = os.environ.copy()
+    env.pop("LENAPI_PROJECT_NAME", None)
+    env.pop("LENAPI_PROJECT_NAMESPACE", None)
+    env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    for name in ("win", "games"):
+        subprocess.run(
+            [sys.executable, "-c", "from lenapi.cli import main; main()", "startproject", name],
+            cwd=tmp_path, env=env, capture_output=True, text=True, check=True,
+        )
+        project = tmp_path / name
+        settings = project / "settings.py"
+        settings.write_text(settings.read_text().replace('API_TITLE = "lenApp"', f'API_TITLE = "{name}"'))
+        (project / "app" / "models.py").write_text(
+            "from lenapi import model\n"
+            "class Probe(model.Model):\n"
+            "    value = model.StringField(max_length=20)\n"
+        )
+        with (project / "main.py").open("a") as main_file:
+            main_file.write(
+                "\nif __package__:\n"
+                "    from .app.models import Probe\n"
+                "else:\n"
+                "    from app.models import Probe\n"
+                "from lenapi.project import project_namespace\n"
+                "@app.get('/probe')\n"
+                "def probe():\n"
+                "    return {'name': app.project_name, 'namespace': project_namespace(), "
+                "'table': Probe.__table__.name}\n"
+                "@app.post('/probe')\n"
+                "async def create_probe():\n"
+                "    row = await Probe.acreate(value=app.project_name)\n"
+                "    return {'value': row.value}\n"
+            )
+            if name == "win":
+                main_file.write('\napp.mount("/gamer", "games")\n')
+
+    source = '''
+import asyncio
+from pathlib import Path
+import httpx
+from main import app
+from app.models import Probe as WinProbe
+from games.app.models import Probe as GamesProbe
+from lenapi.cli import _mounted_app_reload_dirs
+
+child = app._mounted_apps['/gamer']
+assert app.project_name == 'win' and child.project_name == 'games'
+assert app.project_namespace != child.project_namespace
+assert app.database.engine.url.database != child.database.engine.url.database
+WinProbe.__table__.create(app.database.engine)
+GamesProbe.__table__.create(child.database.engine)
+assert set(_mounted_app_reload_dirs('main:app', Path.cwd())) == {
+    str(Path.cwd()), str(Path.cwd().parent / 'games')
+}
+
+async def check():
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        root = (await client.get('/probe')).json()
+        mounted = (await client.get('/gamer/probe')).json()
+        assert root == {'name': 'win', 'namespace': app.project_namespace, 'table': app.project_namespace + '_probe'}
+        assert mounted == {'name': 'games', 'namespace': child.project_namespace, 'table': child.project_namespace + '_probe'}
+        assert (await client.post('/probe')).json() == {'value': 'win'}
+        assert (await client.post('/gamer/probe')).json() == {'value': 'games'}
+        with app.database.session_factory() as db:
+            assert [row.value for row in db.query(WinProbe).all()] == ['win']
+        with child.database.session_factory() as db:
+            assert [row.value for row in db.query(GamesProbe).all()] == ['games']
+        for path in ('/gamer/', '/gamer/docs/', '/gamer/redoc/', '/gamer/openapi.json'):
+            response = await client.get(path)
+            assert response.status_code == 200, (path, response.text)
+        schema = (await client.get('/gamer/openapi.json')).json()
+        assert schema['info']['title'] == 'games'
+        assert schema['servers'] == [{'url': '/gamer'}]
+        assert '/gamer/openapi.json' in (await client.get('/gamer/docs/')).text
+
+asyncio.run(check())
+'''
+    result = subprocess.run(
+        [sys.executable, "-c", source], cwd=tmp_path / "win", env=env,
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    # A mounted project's configured name must match its directory.
+    settings = tmp_path / "games" / "settings.py"
+    settings.write_text(settings.read_text().replace('PROJECT_NAME = "games"', 'PROJECT_NAME = "different_project"'))
+    rejected = subprocess.run(
+        [sys.executable, "-c", "from main import app"], cwd=tmp_path / "win", env=env,
+        capture_output=True, text=True, check=False,
+    )
+    assert rejected.returncode != 0
+    assert "Project identity mismatch" in rejected.stderr

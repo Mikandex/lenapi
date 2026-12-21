@@ -35,6 +35,10 @@ def configure_project(source_file: str, package: str | None = None):
     """Load settings and configure the project namespace before importing LenAPI."""
     project_dir = Path(source_file).resolve().parent
     settings = _load_settings(project_dir, package)
+    return _configure_project_settings(settings, project_dir)
+
+
+def _configure_project_settings(settings: ModuleType, project_dir: Path):
     project_name = getattr(settings, "PROJECT_NAME", None)
     if not isinstance(project_name, str) or not project_name.isidentifier():
         raise RuntimeError("settings.PROJECT_NAME must be a valid Python identifier")
@@ -52,6 +56,17 @@ def configure_project(source_file: str, package: str | None = None):
     os.environ["LENAPI_PROJECT_NAME"] = project_name
     os.environ["LENAPI_PROJECT_NAMESPACE"] = namespace.lower()
     return settings
+
+
+def discover_project_settings(source_file: str, package: str | None = None):
+    """Resolve a generated main module's own settings, including when mounted."""
+    source = Path(source_file).resolve()
+    if source.name != "main.py" or not (source.parent / "settings.py").is_file():
+        return None
+    settings = _load_settings(source.parent, package)
+    if not hasattr(settings, "PROJECT_NAME") and not hasattr(settings, "PROJECT_NAMESPACE"):
+        return None
+    return _configure_project_settings(settings, source.parent)
 
 
 def create_app(source_file: str | None = None, package: str | None = None):
@@ -91,14 +106,16 @@ def load_project_app(project_dir: Path):
     parent = str(project_dir.parent)
     previous_name = os.environ.get("LENAPI_PROJECT_NAME")
     previous_namespace = os.environ.get("LENAPI_PROJECT_NAMESPACE")
-    inserted = parent not in sys.path
-    if inserted:
-        sys.path.insert(0, parent)
+    sys.path.insert(0, parent)
     try:
         module = importlib.import_module(f"{project_dir.name}.main")
+        if Path(module.__file__).resolve() != project_dir / "main.py":
+            raise ValueError(f"Project {project_dir.name!r} resolved outside {project_dir}")
         app = getattr(module, "app", None)
         if app is None:
             raise ValueError(f"Project {project_dir.name!r} does not expose main.app")
+        if getattr(app, "project_name", None) != project_dir.name:
+            raise ValueError(f"Mounted app identity must match project {project_dir.name!r}")
         return app
     finally:
         if previous_name is None:
@@ -109,8 +126,7 @@ def load_project_app(project_dir: Path):
             os.environ.pop("LENAPI_PROJECT_NAMESPACE", None)
         else:
             os.environ["LENAPI_PROJECT_NAMESPACE"] = previous_namespace
-        if inserted:
-            try:
-                sys.path.remove(parent)
-            except ValueError:
-                pass
+        try:
+            sys.path.remove(parent)
+        except ValueError:
+            pass

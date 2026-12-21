@@ -44,6 +44,8 @@ from .models import (
     SET_NULL,
     StringField,
     Sum,
+    StdDev,
+    Variance,
     TextField,
     TimeField,
     TExtfield,
@@ -62,7 +64,7 @@ __all__ = [
     "UniqueConstraint",
     "Email_field", "IP_field", "Phone_field", "TExtfield",
     "BooleanField", "FloatField", "DateTimeField", "DateField", "TimeField", "DurationField", "JSONField", "Json", "UUIDField", "ImageField", "FileField", "FileImageField", "URLField",
-    "Count", "Sum", "Min", "Max", "Avg",
+    "Count", "Sum", "Min", "Max", "Avg", "StdDev", "Variance",
     "ForeignKeyField", "OneToOneField", "OneToManyField", "ManyToManyField", "CASCADE", "SET_NULL", "PROTECT",
     "cascade", "null", "protected",
 ]

@@ -136,7 +136,7 @@ def _uses_basic_auth(endpoint: Callable, auth: Any) -> bool:
 class Route:
     def __init__(
         self, path: str, methods: set[str], endpoint: Callable, response_model: Any = None,
-        *, api_flag: bool = False, cool_time: int = 300, request_body: dict[str, Any] | None = None,
+        *, responses: dict[int, Any] | None = None, api_flag: bool = False, cool_time: int = 300, request_body: dict[str, Any] | None = None,
         include_in_schema: bool = True, tag_name: str | None = None, auth: Any = None,
         throttle: tuple[RateLimit, ...] | None = None,
     ) -> None:
@@ -150,6 +150,15 @@ class Route:
         self.methods = methods
         self.endpoint = endpoint
         self.response_model = response_model
+        if responses is not None:
+            if not isinstance(responses, dict) or any(
+                type(status) is not int or not 200 <= status <= 599
+                for status in responses
+            ):
+                raise ValueError("responses must map HTTP status codes from 200 to 599 to schemas")
+            for schema in responses.values():
+                TypeAdapter(schema)
+        self.responses = dict(responses or {})
         self.request_body = request_body
         self.include_in_schema = include_in_schema
         self.tag_name = tag_name
@@ -191,7 +200,21 @@ class Router:
     """A group of routes that can be mounted on an Application or another Router."""
 
     def __init__(self, *, prefix: str = "", tag_name: str | None = None, auth: Any = None,
-                 throttle: dict[str, str] | None = None) -> None:
+                 throttle: dict[str, str] | None = None,
+                 allowed_devices=None, allowed_browsers=None, allowed_os=None,
+                 blocked_devices=None, blocked_browsers=None, blocked_os=None,
+                 require_trusted_device=None, max_devices=None, allow_multiple_sessions=None,
+                 allowed_plans=None, require_active_subscription=None, subscription_storage=None,
+                 identity_field=None) -> None:
+        self.policies = {k: v for k, v in {
+            "allowed_devices": allowed_devices, "allowed_browsers": allowed_browsers,
+            "allowed_os": allowed_os, "blocked_devices": blocked_devices,
+            "blocked_browsers": blocked_browsers, "blocked_os": blocked_os,
+            "require_trusted_device": require_trusted_device, "max_devices": max_devices,
+            "allow_multiple_sessions": allow_multiple_sessions, "allowed_plans": allowed_plans,
+            "require_active_subscription": require_active_subscription,
+            "subscription_storage": subscription_storage, "identity_field": identity_field,
+        }.items() if v is not None}
         if tag_name is not None and (not isinstance(tag_name, str) or not tag_name.strip()):
             raise ValueError("tag_name must be a non-empty string or None")
         if auth is not None and not callable(auth) and not isinstance(auth, Depends):
@@ -202,6 +225,18 @@ class Router:
         self.throttle = normalize_throttle(throttle)
         self.routes: list[Route] = []
         self.websocket_routes: list[Route] = []
+
+    @property
+    def otp(self):
+        """Resolve the hosting application's OTP service inside a route."""
+        from .otp import current_otp
+        return current_otp()
+
+    async def generate_otp(self, *, token=6, minutes=10, identifier, attempt=None):
+        return await self.otp.generate_otp(token=token, minutes=minutes, identifier=identifier, attempt=attempt)
+
+    async def verify_otp(self, *, identifier, token):
+        return await self.otp.verify_otp(identifier=identifier, token=token)
 
     @staticmethod
     def _normalize_prefix(prefix: str) -> str:
@@ -217,6 +252,7 @@ class Router:
 
     def route(
         self, path: str, *, methods: tuple[str, ...] = ("GET",), response_model: Any = None,
+        responses: dict[int, Any] | None = None,
         api_flag: bool = False, cool_time: int = 300,
         request_body: dict[str, Any] | None = None,
         include_in_schema: bool = True, tag_name: str | None = None, auth: Any = None,
@@ -225,47 +261,48 @@ class Router:
         def decorator(endpoint: Callable):
             self.routes.append(Route(
                 self.prefix + self._normalize_path(path), {method.upper() for method in methods},
-                endpoint, response_model, api_flag=api_flag, cool_time=cool_time,
+                endpoint, response_model, responses=responses, api_flag=api_flag, cool_time=cool_time,
                 request_body=request_body, include_in_schema=include_in_schema,
                 tag_name=self.tag_name if tag_name is None else tag_name,
                 auth=self.auth if auth is None else auth,
                 throttle=self.throttle if throttle is None else normalize_throttle(throttle),
             ))
+            self.routes[-1].policies = dict(self.policies)
             return endpoint
         return decorator
 
-    def get(self, path: str, *, response_model: Any = None, api_flag: bool = False, cool_time: int = 300,
+    def get(self, path: str, *, response_model: Any = None, responses: dict[int, Any] | None = None, api_flag: bool = False, cool_time: int = 300,
             include_in_schema: bool = True, tag_name: str | None = None, auth: Any = None,
             throttle: dict[str, str] | None = None):
-        return self.route(path, methods=("GET",), response_model=response_model, api_flag=api_flag,
+        return self.route(path, methods=("GET",), response_model=response_model, responses=responses, api_flag=api_flag,
                           cool_time=cool_time, include_in_schema=include_in_schema, tag_name=tag_name,
                           auth=auth, throttle=throttle)
 
-    def post(self, path: str, *, response_model: Any = None, api_flag: bool = False, cool_time: int = 300,
+    def post(self, path: str, *, response_model: Any = None, responses: dict[int, Any] | None = None, api_flag: bool = False, cool_time: int = 300,
              request_body: dict[str, Any] | None = None, include_in_schema: bool = True,
              tag_name: str | None = None, auth: Any = None, throttle: dict[str, str] | None = None):
-        return self.route(path, methods=("POST",), response_model=response_model, api_flag=api_flag,
+        return self.route(path, methods=("POST",), response_model=response_model, responses=responses, api_flag=api_flag,
                           cool_time=cool_time, request_body=request_body, include_in_schema=include_in_schema,
                           tag_name=tag_name, auth=auth, throttle=throttle)
 
-    def put(self, path: str, *, response_model: Any = None, api_flag: bool = False, cool_time: int = 300,
+    def put(self, path: str, *, response_model: Any = None, responses: dict[int, Any] | None = None, api_flag: bool = False, cool_time: int = 300,
             include_in_schema: bool = True, tag_name: str | None = None, auth: Any = None,
             throttle: dict[str, str] | None = None):
-        return self.route(path, methods=("PUT",), response_model=response_model, api_flag=api_flag,
+        return self.route(path, methods=("PUT",), response_model=response_model, responses=responses, api_flag=api_flag,
                           cool_time=cool_time, include_in_schema=include_in_schema, tag_name=tag_name,
                           auth=auth, throttle=throttle)
 
-    def patch(self, path: str, *, response_model: Any = None, api_flag: bool = False, cool_time: int = 300,
+    def patch(self, path: str, *, response_model: Any = None, responses: dict[int, Any] | None = None, api_flag: bool = False, cool_time: int = 300,
               include_in_schema: bool = True, tag_name: str | None = None, auth: Any = None,
               throttle: dict[str, str] | None = None):
-        return self.route(path, methods=("PATCH",), response_model=response_model, api_flag=api_flag,
+        return self.route(path, methods=("PATCH",), response_model=response_model, responses=responses, api_flag=api_flag,
                           cool_time=cool_time, include_in_schema=include_in_schema, tag_name=tag_name,
                           auth=auth, throttle=throttle)
 
-    def delete(self, path: str, *, response_model: Any = None, api_flag: bool = False, cool_time: int = 300,
+    def delete(self, path: str, *, response_model: Any = None, responses: dict[int, Any] | None = None, api_flag: bool = False, cool_time: int = 300,
                include_in_schema: bool = True, tag_name: str | None = None, auth: Any = None,
                throttle: dict[str, str] | None = None):
-        return self.route(path, methods=("DELETE",), response_model=response_model, api_flag=api_flag,
+        return self.route(path, methods=("DELETE",), response_model=response_model, responses=responses, api_flag=api_flag,
                           cool_time=cool_time, include_in_schema=include_in_schema, tag_name=tag_name,
                           auth=auth, throttle=throttle)
 
@@ -286,7 +323,7 @@ class Router:
         mount_prefix = self._normalize_prefix(prefix)
         for route in router.routes:
             self.routes.append(Route(
-                mount_prefix + route.path, route.methods, route.endpoint, route.response_model,
+                mount_prefix + route.path, route.methods, route.endpoint, route.response_model, responses=route.responses,
                 api_flag=route.api_flag, cool_time=route.cool_time,
                 request_body=route.request_body, include_in_schema=route.include_in_schema,
                 tag_name=(tag_name if tag_name is not None else
@@ -294,6 +331,7 @@ class Router:
                 auth=route.auth if route.auth is not None else self.auth,
                 throttle=route.throttle if route.throttle is not None else self.throttle,
             ))
+            self.routes[-1].policies = {**self.policies, **getattr(route, "policies", {})}
         for route in router.websocket_routes:
             self.websocket_routes.append(Route(
                 mount_prefix + route.path, {"WEBSOCKET"}, route.endpoint
@@ -437,6 +475,7 @@ class Application(Router):
         self._middleware_stack = None
         self._mounted_apps: dict[str, Application] = {}
         self._admin_parent: Application | None = None
+        self.redis_url = redis_url
         self.security_storage = (security_storage or ip_flag_backend or "memory").lower()
         self.security_store = create_security_store(
             self.security_storage,
@@ -451,6 +490,32 @@ class Application(Router):
             redis_url=redis_url,
         )
 
+    @property
+    def otp(self):
+        """Lazy OTP service using the configured security storage."""
+        if not hasattr(self, "_otp_service"):
+            from .otp import OTPService
+            self._otp_service = OTPService(self.security_store)
+        return self._otp_service
+
+    async def generate_otp(self, *, token=6, minutes=10, identifier, attempt=None):
+        return await self.otp.generate_otp(token=token, minutes=minutes, identifier=identifier, attempt=attempt)
+
+    async def verify_otp(self, *, identifier, token):
+        return await self.otp.verify_otp(identifier=identifier, token=token)
+
+    @property
+    def devices(self):
+        from .devices import DeviceService
+        if not hasattr(self, "_device_service"):
+            self._device_service = DeviceService()
+        return self._device_service
+
+    @property
+    def subscriptions(self):
+        from .policies import SubscriptionService
+        return SubscriptionService()
+
     def add_middleware(self, middleware_class, **options) -> None:
         """Add ASGI middleware, for example ``app.add_middleware(CORSMiddleware, ...)``.
 
@@ -458,16 +523,31 @@ class Application(Router):
         """
         if not callable(middleware_class):
             raise TypeError("middleware_class must be callable")
+        configure = getattr(middleware_class, "configure_app", None)
+        if configure:
+            configure(self, options)
         self.user_middleware.append((middleware_class, options))
         self._middleware_stack = None
 
     async def __call__(self, scope, receive, send) -> None:
+        from .project import project_namespace_context
+        from .otp import _current_app
+
         if self._middleware_stack is None:
             app = self._dispatch
             for middleware_class, options in reversed(self.user_middleware):
                 app = middleware_class(app, **options)
             self._middleware_stack = app
-        await self._middleware_stack(scope, receive, send)
+        token = _current_app.set(self)
+        try:
+            namespace = getattr(self, "project_namespace", None)
+            if namespace:
+                with project_namespace_context(namespace):
+                    await self._middleware_stack(scope, receive, send)
+            else:
+                await self._middleware_stack(scope, receive, send)
+        finally:
+            _current_app.reset(token)
 
     def mount(self, path: str, app: "Application | str") -> None:
         """Mount an independent LenAPI app at any chosen URL prefix.
@@ -478,7 +558,8 @@ class Application(Router):
         if not isinstance(path, str) or not path.startswith("/"):
             raise ValueError("mount path must be an absolute path such as '/gamer'")
         normalized = "/" + path.strip("/")
-        if normalized == "/" or "?" in normalized or "#" in normalized:
+        if (normalized == "/" or "?" in normalized or "#" in normalized
+                or any(part in {"", ".", ".."} for part in normalized[1:].split("/"))):
             raise ValueError("mount path must be a named absolute path such as '/gamer'")
         if isinstance(app, str):
             if not app.isidentifier() or app.lower() == "lenora":
@@ -692,6 +773,7 @@ class Application(Router):
                     async_session_token = set_current_async_session(async_session)
                 dependency_cache: dict[Callable, Any] = {}
                 response = None
+                identity = None
                 # Authentication credentials are untrusted until verified.
                 # Apply anonymous limits before calling the authenticator so
                 # password hashing and other expensive checks are rate-limited.
@@ -709,6 +791,9 @@ class Application(Router):
                     response = await self._enforce_rate_limits(
                         route, request, identity, scopes={"authenticated"}
                     )
+                if response is None and getattr(route, "policies", None):
+                    from .policies import enforce_route_policy
+                    await enforce_route_policy(route.policies, request, identity, route.auth)
                 if response is None:
                     kwargs = await self._build_arguments(
                         route.endpoint, request, raw_params, session, dependency_cache, set(), async_session
@@ -717,17 +802,28 @@ class Application(Router):
                     if isinstance(result, Response):
                         response = result
                     else:
-                        if route.response_model is not None:
+                        status_code = 200
+                        if isinstance(result, tuple) and result and type(result[0]) is int:
+                            if len(result) != 2 or not 200 <= result[0] <= 599:
+                                response = JSONResponse({"detail": "Invalid response status or tuple"}, status_code=500)
+                                await response(route_scope, receive, send)
+                                return
+                            status_code, result = result
+                        schema = route.responses.get(
+                            status_code, route.response_model if 200 <= status_code < 300 else None
+                        )
+                        if schema is not None:
                             try:
-                                result = TypeAdapter(route.response_model).validate_python(
+                                adapter = TypeAdapter(schema)
+                                result = adapter.validate_python(
                                     result, from_attributes=True
                                 )
-                                result = TypeAdapter(route.response_model).dump_python(result, mode="json")
+                                result = adapter.dump_python(result, mode="json")
                             except ValidationError:
                                 response = JSONResponse({"detail": "Invalid response data"}, status_code=500)
                                 await response(route_scope, receive, send)
                                 return
-                        response = JSONResponse(result)
+                        response = Response(status_code=status_code) if status_code in (204, 304) else JSONResponse(result, status_code=status_code)
             except ValidationError:
                 response = JSONResponse({"error": "Invalid request"}, status_code=422)
             except MultipleResultsFound:
@@ -1092,6 +1188,8 @@ class Application(Router):
                     if application.security_storage == "redis":
                         await application.security_store.close()
                     await application.cache.close()
+                    if hasattr(application, "_policy_redis_store") and application._policy_redis_store is not application.security_store:
+                        await application._policy_redis_store.close()
                     if application.database is not None:
                         application.database.close()
                     if application.async_database is not None:
@@ -1258,6 +1356,9 @@ class Application(Router):
                     items = uploaded if isinstance(uploaded, list) else [uploaded]
                     if not all(isinstance(item, UploadFile) for item in items):
                         raise HTTPException(422, f"'{name}' must contain uploaded files")
+                    if file_marker is not None:
+                        for item in items:
+                            item.upload_directory = file_marker.upload_directory
                     values[name] = items
                 else:
                     if isinstance(uploaded, list):
@@ -1266,6 +1367,8 @@ class Application(Router):
                         uploaded = uploaded[0]
                     if not isinstance(uploaded, UploadFile):
                         raise HTTPException(422, f"'{name}' must be an uploaded file")
+                    if file_marker is not None:
+                        uploaded.upload_directory = file_marker.upload_directory
                     values[name] = uploaded
                 continue
             if isinstance(parameter.default, Body):
@@ -1359,8 +1462,25 @@ class LENAPI(Application):
                  admin_monitoring_enabled: bool | None = None) -> None:
         # Project settings are optional, so importing lenapi outside a project
         # continues to work with the framework defaults.
+        inferred_package = None
+        inferred_project = False
+        if settings is None:
+            caller = inspect.currentframe().f_back
+            try:
+                source_file = caller.f_globals.get("__file__") if caller else None
+                if source_file and not source_file.startswith("<"):
+                    from lenapi_bootstrap import discover_project_settings
+
+                    inferred_package = caller.f_globals.get("__package__") or None
+                    settings = discover_project_settings(source_file, inferred_package)
+                    inferred_project = settings is not None
+            finally:
+                del caller
         if settings is not None:
             project_settings = settings
+            if inferred_project:
+                model_module = f"{inferred_package}.app.models" if inferred_package else "app.models"
+                import_module(model_module)
         else:
             try:
                 project_settings = import_module("settings")

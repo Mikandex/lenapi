@@ -703,7 +703,139 @@ with app.database.transaction() as db:
 
 For async work, use `async with app.async_database.transaction() as db:` and await each SQLAlchemy operation. The context commits on success, rolls back if an exception escapes, and closes the session.
 
+## Generate an OTP
+
+Use `generate_otp()` for a six-digit code or specify a length from 4 through 8. The result is a string so leading zeros are preserved.
+
+```python
+from lenapi import generate_otp
+
+code = generate_otp()
+four_digits = generate_otp(4)
+five_digits = generate_otp(5)
+seven_digits = generate_otp(7)
+eight_digits = generate_otp(8)
+```
+
+The helper generates a code only. Store it with a short expiration, limit verification attempts, and invalidate it after successful verification. Never return or log the code in production.
+
+### Expiring and single-use OTPs
+
+Use the application methods to store a code and verify it by identifier. The code is returned to your server for delivery through SMS or email.
+
+```python
+from lenapi import LENAPI
+
+app = LENAPI()
+
+async def send_code(email: str):
+    code = await app.generate_otp(token=4, minutes=20, identifier=email)
+    await send_email(email, f"Your verification code is {code}")
+
+async def check_code(email: str, token: str):
+    return await app.verify_otp(identifier=email, token=token)
+```
+
+The same methods accept a phone number as the identifier. Use a consistent phone format, preferably E.164. The token length is 4–8 digits, the default is 6, and `minutes` defaults to 10. Verification returns a boolean and a successful code can be used once. A new code replaces the previous one. The default limit is five verification attempts per code. Pass `attempt=3` to `app.generate_otp()` or `api.generate_otp()` to allow three attempts for that code.
+
+To use the shorter function names, bind the application methods.
+
+```python
+generate_otp = app.generate_otp
+verify_otp = app.verify_otp
+
+code = await generate_otp(token=4, minutes=20, identifier="ada@example.com")
+valid = await verify_otp(identifier="ada@example.com", token=code)
+```
+
+For multiple workers, configure shared security storage and set `LENAPI_OTP_SECRET` to the same random secret of at least 32 bytes on every worker.
+
+```python
+import os
+from lenapi import LENAPI
+
+app = LENAPI(security_storage="redis", redis_url=os.environ["REDIS_URL"])
+```
+
+Install the Redis extra when using Redis. Database security storage also works after its migrations. Without a shared store, OTPs are process-local and disappear on restart. Rate-limit code issuance and verification endpoints to prevent SMS abuse and guessing. Never return the code from a public issuance endpoint.
+
+### OTP in a Router
+
+Inside a route, the router uses the hosting application's OTP service and security storage.
+
+```python
+from lenapi import LENAPI, Router
+
+app = LENAPI()
+api = Router(prefix="/auth")
+
+@api.post("/send-code")
+async def send_code(payload: SendCodeSchema):
+    code = await api.generate_otp(
+        token=4, minutes=20, identifier=payload.email, attempt=3
+    )
+    await send_email(payload.email, f"Your code is {code}")
+    return {"sent": True}
+
+@api.post("/verify-code")
+async def verify_code(payload: VerifyCodeSchema):
+    valid = await api.verify_otp(identifier=payload.email, token=payload.token)
+    return {"valid": valid}
+
+app.include_router(api)
+```
+
+Define `SendCodeSchema` and `VerifyCodeSchema` with the relevant fields and provide your email sender. Router OTP methods require an active request. Outside a request, use the application methods.
+
 ## Cache service
+
+Use `app.cache` for JSON-compatible values. The default memory backend is local to each process. Use Redis or database storage when workers need to share values.
+
+### Set and read values
+
+```python
+from lenapi import LENAPI
+
+app = LENAPI()
+
+@app.get("/cache-example")
+async def cache_example():
+    await app.cache.set("course:42", {"title": "Python"}, ttl=300)
+    course = await app.cache.get("course:42", default=None)
+    return {"course": course}
+```
+
+`ttl` is measured in seconds. Omit it to keep the value until deleted. Missing or expired keys return the supplied default.
+
+### Delete a value
+
+```python
+await app.cache.delete("course:42")
+```
+
+### Configure Redis
+
+```python
+import os
+from lenapi import LENAPI
+
+app = LENAPI(cache_backend="redis", redis_url=os.environ["REDIS_URL"])
+```
+
+Install Redis support with `python -m pip install 'lenapi[redis]'`. For database storage use `cache_backend="database"` with a configured database and apply migrations. `clear()` is available for memory storage only.
+
+### Store a short-lived verification code
+
+```python
+from lenapi import generate_otp
+
+code = generate_otp(6)
+await app.cache.set(f"verify:{user_id}", code, ttl=300)
+# Deliver code through your email or SMS provider.
+```
+
+The cache is not an atomic one-time verification mechanism. For production, enforce attempt limits and consume codes atomically using a suitable shared store.
+
 
 `app.cache` is an async JSON-value cache. Set `CACHE_BACKEND` in `settings.py` to `"memory"` (default), `"database"`, or `"redis"`. SQL database-backed cache uses the shared `lenapi_security_store` table, so run `python lenora.py migration` first. To use Redis, set `CACHE_BACKEND = "redis"` and configure `REDIS_URL`:
 
@@ -863,6 +995,73 @@ python lenora.py background-worker
 ```
 
 The API process and worker must register the same task names and handlers. `run_once()` is available for one-job execution in tests or custom worker loops; `status(job_id)` returns the persisted job status.
+
+### Scheduled background jobs
+
+The same worker also schedules recurring jobs. Register schedules in the module that exports `queue` so each worker loads them.
+
+```python
+from lenapi import BackgroundQueue
+
+queue = BackgroundQueue(app.database)
+
+@queue.every(minutes=5, name="cleanup")
+async def cleanup():
+    ...
+
+@queue.every(hours=2, name="refresh_reports", run_immediately=True)
+def refresh_reports():
+    ...
+
+@queue.daily_at("09:00", timezone="Africa/Lagos", name="daily_report")
+async def daily_report():
+    ...
+```
+
+Start the worker as usual.
+
+```bash
+python lenora.py background-worker
+```
+
+`every()` accepts seconds, minutes, hours and days, with a minimum total interval of one second. Intervals align to Unix time. By default the first run is at the next interval boundary. Set `run_immediately=True` to enqueue the current interval on startup.
+
+`daily_at()` accepts an HH:MM time and an IANA timezone, defaulting to UTC. The next occurrence is scheduled in that timezone. Daylight-saving transitions follow Python's zoneinfo timestamp conversion.
+
+Workers enqueue scheduled jobs when polling. Long-running jobs can delay scheduling. Missed intervals during downtime are skipped on restart. Database and Redis backends deduplicate scheduled jobs across workers using the same queue and schedule names. Handlers should still be idempotent because job delivery can be retried. Memory queues are for single-process development only.
+
+To pass arguments, use `args=(...)` and `kwargs={...}` on the decorator. Values must be JSON-compatible.
+
+### Cron schedules
+
+Use `queue.cron()` for calendar schedules. The five fields are minute, hour, day of month, month and day of week.
+
+```python
+@queue.cron("*/5 * * * *", name="cleanup")
+async def cleanup():
+    ...
+
+@queue.cron("0 9 * * 1-5", timezone="Africa/Lagos", name="weekday_report")
+async def weekday_report():
+    ...
+
+@queue.cron("0 0 1 * *", timezone="Africa/Lagos", name="monthly_report")
+async def monthly_report():
+    ...
+```
+
+| Expression | Runs |
+| --- | --- |
+| `*/5 * * * *` | Every five minutes |
+| `0 * * * *` | Every hour |
+| `0 9 * * *` | Daily at 09:00 |
+| `0 9 * * 1-5` | Weekdays at 09:00 |
+| `0 0 * * 0` | Sundays at midnight |
+| `0 0 1 * *` | First day of each month |
+
+Numeric lists, ranges and steps are supported. Sunday is 0 or 7. When both day-of-month and day-of-week are restricted, either can match. The default timezone is UTC. Nonexistent local times are skipped and repeated local times run once at their first occurrence.
+
+Run `python lenora.py background-worker` as usual. Cron jobs use the same queue, retries and scheduling deduplication as interval jobs. Missed occurrences during worker downtime are skipped.
 
 Swagger UI is available at [http://127.0.0.1:8009/docs/](http://127.0.0.1:8009/docs/), ReDoc at [http://127.0.0.1:8009/redoc/](http://127.0.0.1:8009/redoc/), and the generated OpenAPI document at [http://127.0.0.1:8009/openapi.json](http://127.0.0.1:8009/openapi.json). All three are enabled by default and use the same OpenAPI schema. Set `API_TITLE`, `API_VERSION`, `DOCS_URL`, `REDOC_URL`, and `OPENAPI_URL` in `settings.py` to configure the documentation metadata and paths; set `REDOC_URL = None` to disable ReDoc. You can also pass overrides directly to `LENAPI(title="My API", version="1.0.0", docs_url="/docs/", redoc_url="/redoc/", openapi_url="/openapi.json")`.
 
@@ -1523,6 +1722,20 @@ This mounts routes such as `/auth/google/login` and `/auth/google/callback` only
 
 The provider's OAuth access token is used internally and is never returned. A successful social login requires `SOCIAL_AUTH_SUCCESS_CALLBACK`; without it the callback returns a generic `503` and no identity data. The browser callback never returns provider identity or a LenAPI token. `jwt_enabled` remains accepted for compatibility but credential issuance belongs to your backend callback. Google and LinkedIn use OIDC identity endpoints in this integration; GitHub uses OAuth 2.0 and its profile/email APIs, not OIDC.
 
+**LenAPI recognizes `redirect_url` as a special response key in the social-login success webhook.** Return it exactly as written in a JSON object. LenAPI reads the key and sends a browser redirect to its value. Returning an ordinary JSON object from another route does not automatically redirect the browser.
+
+```python
+from urllib.parse import urlencode
+import secrets
+
+token = secrets.token_urlsafe(32)
+# Store the short-lived exchange code securely on your server.
+redirect_url = FRONTEND + "?" + urlencode({"token": token})
+return {"redirect_url": redirect_url}
+```
+
+Here `FRONTEND` is your trusted frontend URL without an existing query string. Store and consume the exchange code once before issuing credentials. `redirect_url` is a LenAPI social-auth response convention, not a Python keyword.
+
 To keep provider identity out of the browser response and let your backend own login/session handling, configure `SOCIAL_AUTH_SUCCESS_CALLBACK`. LenAPI validates the provider callback and POSTs the verified identity as JSON to your backend. The webhook must return JSON containing `redirect_url`; LenAPI redirects the browser to that URL and forwards any `Set-Cookie` headers from the webhook response. Redirect URLs must use HTTPS; HTTP is accepted only for localhost development. Query parameters are allowed so the webhook can include a short-lived, single-use exchange code; URL fragments are rejected. Do not put a bearer token or provider access token in the redirect URL. When callback mode is enabled, your backend owns JWT/session issuance; `jwt_enabled` does not cause LenAPI to create or return a JWT.
 
 ```python
@@ -1581,6 +1794,67 @@ def delete_reports(identity=Depends(admin_access)):
 def create_student(identity=Depends(write_students)):
     return {"created_by": identity["sub"]}
 ```
+
+### Role-based access with `require_role()`
+
+Import `require_role` from `lenapi`. The helper checks the authenticated identity's `role` or `roles` claim. Use a trusted role from your database when issuing a token.
+
+For example, define a user model with a role field and a hashed password.
+
+```python
+from lenapi import model
+
+class Account(model.Model):
+    email = model.EmailField(unique=True)
+    password = model.StringField(max_length=255)
+    role = model.StringField(max_length=30, default="student")
+```
+
+Create tokens after verifying credentials. This example assumes the model is migrated and passwords were stored with `make_password()`.
+
+```python
+import os
+from pydantic import BaseModel
+from lenapi import LENAPI, JWTAuth, HTTPException, verify_password
+from app.models import Account
+
+app = LENAPI()
+auth = JWTAuth(os.environ["JWT_SECRET"], security_store=app.security_store)
+
+class LoginInput(BaseModel):
+    email: str
+    password: str
+
+@app.post("/login")
+async def login(payload: LoginInput):
+    user = await Account.aget(email=payload.email)
+    if user is None or not verify_password(payload.password, user.password):
+        raise HTTPException(401, "Invalid credentials")
+    return await auth.issue_tokens(str(user.id), claims={"role": user.role})
+```
+
+Protect individual routes or an entire router with the same authenticator.
+
+```python
+from lenapi import Depends, Router, require_role
+
+admin_only = require_role("admin", auth=auth)
+staff_access = require_role("admin", "supervisor", auth=auth)
+
+@app.get("/admin/dashboard")
+async def dashboard(identity=Depends(admin_only)):
+    return {"user_id": identity["sub"]}
+
+staff = Router(prefix="/staff", auth=staff_access)
+
+@staff.get("/reports")
+async def reports(identity=Depends(staff_access)):
+    return {"user_id": identity["sub"]}
+
+app.include_router(staff)
+```
+
+Multiple roles mean any listed role is sufficient. Missing or invalid credentials return 401. A valid identity without a matching role returns 403. Role claims reflect the token at issuance, so changing a database role does not immediately change existing tokens. Use short token lifetimes or revocation when immediate removal is required.
 
 For object-level authorization, load the requested row and check that its owner matches the authenticated user's `sub`, `user_id`, or `id`. The dependency returns the row on success and returns `404` when the row is missing or belongs to someone else:
 
@@ -2544,6 +2818,417 @@ The engine is disposed on ASGI lifespan shutdown. For response serialization fro
 - Request cookie parsing through `request.cookies`, plus `Response.set_cookie()` and `Response.delete_cookie()`
 
 The installable library lives in `lenapi/`; runnable applications and their migrations are kept separately under `app/`. The standalone wheel and source download contain the framework, packaging metadata, documentation, and library tests, but omit application code and local databases.
+
+## Security storage cleanup
+
+The in-memory cache and `MemoryMiddlewareStore` remove expired entries as
+operations access the store. Each instance holds at most 100,000 live entries
+by default. You can set `max_entries` when constructing either store:
+
+```python
+from lenapi import Cache, MemoryMiddlewareStore
+
+cache = Cache(max_entries=20_000)
+store = MemoryMiddlewareStore(max_entries=20_000)
+```
+
+When the limit is reached, writes of new keys raise `MemoryStoreFull` from
+`lenapi.ttl_store`. Live entries remain in place so security counters and
+revocation records are not silently discarded. Use Redis or database storage
+for shared state across workers.
+
+HMAC authentication retains each nonce through the end of the signed
+timestamp's acceptance window. Configure a shared nonce store when running
+multiple workers.
+
+SQL and MongoDB security stores remove expired records during traffic, at most
+once every five minutes per store instance. Cleanup runs in batches of up to
+10,000 records per pass. You can also call
+`await app.security_store.cleanup_expired()` from a scheduled job when using
+a database security store. Repeat the call if a large backlog remains.
+For SQL projects, run `python lenora.py migration` and
+`python lenora.py migrate` to add the expiry index to an existing store table.
+For MongoDB, an index on `expires_at` can speed up cleanup on large collections.
+
+## Production middleware
+
+LenAPI provides eight opt-in ASGI middleware classes. Import them from `lenapi` or `lenapi.middleware` and register them with `app.add_middleware`. The first registered middleware is the outermost.
+
+| Middleware | Purpose |
+| --- | --- |
+| `IdempotencyMiddleware` | Replays bounded successful responses for repeated mutation requests with an `Idempotency-Key`. |
+| `TimeoutMiddleware` | Returns 504 when a request exceeds its deadline before response headers are sent. |
+| `ConcurrencyLimitMiddleware` | Returns 503 when the process reaches its active request limit. |
+| `TokenRevocationMiddleware` | Rejects revoked Bearer JWTs using a shared store. |
+| `AuditMiddleware` | Sends request outcome metadata to a sync or async audit sink. |
+| `AccessLogMiddleware` | Logs method, path, status and elapsed time without query strings or headers. |
+| `PIIRedactionMiddleware` | Logs sanitized metadata and optionally redacted, bounded JSON bodies. |
+| `MetricsMiddleware` | Tracks process-local request counts and duration totals. |
+
+### Configure the controls
+
+The following example uses process-local storage for development. For multiple workers, configure Redis or database security storage and use `app.security_store` instead of `MemoryMiddlewareStore()`. Database storage requires the security store migration. Keep the JWT signing key in the environment.
+
+```python
+import os
+from functools import partial
+from lenapi import (
+    LENAPI, JWTAuth, MemoryMiddlewareStore, jwt_identity,
+    IdempotencyMiddleware, TimeoutMiddleware, ConcurrencyLimitMiddleware,
+    TokenRevocationMiddleware, AuditMiddleware, AccessLogMiddleware,
+    PIIRedactionMiddleware, MetricsMiddleware, logger,
+)
+
+app = LENAPI()
+store = MemoryMiddlewareStore()  # development only
+auth = JWTAuth(os.environ["JWT_SECRET"], security_store=store)
+
+async def audit(event):
+    logger.info("Audit event: %s", event)
+
+app.add_middleware(AccessLogMiddleware)
+app.add_middleware(MetricsMiddleware)
+app.add_middleware(TimeoutMiddleware, seconds=30)
+app.add_middleware(ConcurrencyLimitMiddleware, max_requests=100)
+app.add_middleware(TokenRevocationMiddleware, auth=auth, store=store)
+app.add_middleware(
+    IdempotencyMiddleware,
+    store=store,
+    identify=partial(jwt_identity, auth=auth, store=store),
+    ttl=86400,
+    lock_ttl=300,
+)
+app.add_middleware(AuditMiddleware, sink=audit)
+app.add_middleware(PIIRedactionMiddleware)  # JSON body logging is off by default
+```
+
+Keep route authentication and authorization in place. The idempotency identity callback runs before route dependencies and must enforce any authorization needed on replay. The example verifies the JWT and session; applications with role or resource restrictions should supply a callback that checks those restrictions too. Apply idempotency only to appropriate operations. Requests without a key pass through. Reusing a key with a different body or query returns 409. Concurrent attempts return 409 while the lease is held. Only bounded 2xx responses without cookies are cached. Failed or oversized requests retain the lease until it expires. Set the lease longer than the maximum operation duration. For payments, use a durable database uniqueness constraint and transaction as well, since a process crash can occur after a side effect and before a response is cached.
+
+Send a key with a request and reuse it only for retries of the same operation.
+
+```bash
+curl -X POST http://127.0.0.1:8009/payments \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "Idempotency-Key: order-123" \
+  -H "Content-Type: application/json" \
+  -d '{"amount": 100}'
+```
+
+Revoke a verified token on logout by calling `await revoke_token(token, auth=auth, store=store)` after importing `revoke_token` from `lenapi`. Revoke both access and refresh tokens when logging out a token pair. Revocation applies when the checking middleware or refresh flow uses the same store. Existing tokens remain valid in applications that do not enable the check.
+
+Timeouts cancel asynchronous request processing and cannot stop work already running in a thread or undo committed operations. Streaming responses that have already started cannot be replaced with a 504. Concurrency limits and metrics are per process.
+
+Set `log_json=True` on `PIIRedactionMiddleware` to log bounded JSON with named sensitive fields replaced. Add application-specific field names with `sensitive_keys=["customer_id"]`. Redaction does not inspect arbitrary text or sanitize logs emitted by other code. Avoid logging secrets and personal data in URLs, free text or custom log messages. Audit sinks are best effort and should use durable storage when required.
+
+For a metrics snapshot, wrap the application explicitly and expose the snapshot through a protected endpoint if needed.
+
+```python
+metrics = MetricsMiddleware(app)
+# Serve main:metrics with Uvicorn.
+print(metrics.snapshot())
+```
+
+## Middleware reference and individual examples
+
+All middleware is opt-in. Start with `from lenapi import LENAPI` and `app = LENAPI()`. The snippets below assume that `app` already exists. Register middleware before serving requests.
+
+### 1. CORS
+
+Allows a browser origin to call the API. Use explicit origins when sending credentials.
+
+```python
+from lenapi import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://app.example.com"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST"],
+)
+```
+
+### 2. GZip
+
+Compresses eligible responses for clients that accept gzip.
+
+```python
+from lenapi import GZipMiddleware
+
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
+```
+
+### 3. Request ID
+
+Adds a request ID to the response and stores it in ASGI request state.
+
+```python
+from lenapi import RequestIDMiddleware
+
+app.add_middleware(RequestIDMiddleware, header_name="X-Request-ID")
+```
+
+### 4. Timing
+
+Adds the `X-Process-Time-Ms` response header by default.
+
+```python
+from lenapi import TimingMiddleware
+
+app.add_middleware(TimingMiddleware)
+```
+
+### 5. Documentation authentication
+
+Protect the configured documentation URLs with an authenticator. Here `docs_auth` is your configured authentication dependency.
+
+```python
+from lenapi import DocsAuthMiddleware
+
+app.add_middleware(
+    DocsAuthMiddleware,
+    auth=docs_auth,
+    paths=(app.docs_url, app.redoc_url, app.openapi_url),
+)
+```
+
+### 6. Idempotency
+
+Replays successful responses for authenticated retries using the same key. Configure a shared security store for multiple workers.
+
+```python
+from functools import partial
+from lenapi import IdempotencyMiddleware, JWTAuth, MemoryMiddlewareStore, jwt_identity
+import os
+
+store = MemoryMiddlewareStore()  # single-process development
+auth = JWTAuth(os.environ["JWT_SECRET"], security_store=store)
+app.add_middleware(
+    IdempotencyMiddleware,
+    store=store,
+    identify=partial(jwt_identity, auth=auth, store=store),
+    ttl=86400,
+    lock_ttl=300,
+)
+```
+
+Use an identity callback that also checks operation-specific permissions before replaying protected results. Send an `Idempotency-Key` header on mutation requests.
+
+### 7. Timeout
+
+```python
+from lenapi import TimeoutMiddleware
+
+app.add_middleware(TimeoutMiddleware, seconds=30)
+```
+
+Returns 504 if the deadline expires before response headers are sent.
+
+### 8. Concurrency limit
+
+```python
+from lenapi import ConcurrencyLimitMiddleware
+
+app.add_middleware(ConcurrencyLimitMiddleware, max_requests=100)
+```
+
+Returns 503 when the per-process limit is reached.
+
+### 9. Token revocation
+
+Use the same `auth` and `store` as your JWT login flow.
+
+```python
+from lenapi import TokenRevocationMiddleware, revoke_token
+
+app.add_middleware(TokenRevocationMiddleware, auth=auth, store=store)
+
+# In an authenticated logout handler:
+# await revoke_token(access_token, auth=auth, store=store)
+```
+
+Revoke the refresh token too if logging out a token pair. Refresh checks revocation when the same security store is configured on the authenticator.
+
+### 10. Audit
+
+```python
+from lenapi import AuditMiddleware, logger
+
+async def write_audit(event):
+    logger.info("Audit %s", event)
+
+app.add_middleware(AuditMiddleware, sink=write_audit)
+```
+
+The sink receives method, path, status, request ID and duration. Use a durable sink for compliance requirements. Sink failures are logged.
+
+### 11. Access log
+
+```python
+from lenapi import AccessLogMiddleware
+
+app.add_middleware(AccessLogMiddleware)
+```
+
+Logs the method, path, status and elapsed time. Query strings and headers are excluded.
+
+### 12. PII redaction
+
+```python
+from lenapi import PIIRedactionMiddleware
+
+app.add_middleware(
+    PIIRedactionMiddleware,
+    log_json=True,
+    sensitive_keys=["customer_id"],
+    max_log_bytes=16384,
+)
+```
+
+JSON logging is off by default. Named sensitive fields are redacted in this middleware's logs. The request itself is unchanged. Free-text values and logs from other components are not automatically sanitized.
+
+### 13. Metrics
+
+```python
+from lenapi import MetricsMiddleware
+
+metrics_app = MetricsMiddleware(app)
+# Serve main:metrics_app with Uvicorn.
+# metrics_app.snapshot() returns counts and duration totals.
+```
+
+Metrics are process-local. Protect any endpoint that exposes the snapshot.
+
+## Redirect responses
+
+Return `RedirectResponse` from a route to redirect the client to another endpoint or an external HTTP(S) URL.
+
+```python
+from lenapi import LENAPI, RedirectResponse
+
+app = LENAPI()
+
+@app.get("/old")
+def old():
+    return RedirectResponse("/new")
+
+@app.get("/new")
+def new():
+    return {"message": "Welcome"}
+
+@app.post("/continue")
+def continue_login():
+    return RedirectResponse("https://app.example.com/dashboard", status_code=303)
+```
+
+The default status is 307. Use 303 to switch a POST to GET after redirecting. Supported statuses are 301, 302, 303, 307 and 308. Query parameters can be included with `urllib.parse.urlencode`.
+
+Local paths must start with a single slash. Use trusted destinations and validate any user-supplied redirect targets against an allowlist. Social-login success webhooks still return the JSON `redirect_url` key because LenAPI performs the browser redirect after the server-to-server callback.
+
+## Opt-in policy middleware
+
+The following 24 classes are available from `lenapi` and `lenapi.middleware`. Register only the policies you need. Middleware runs in registration order. Examples below assume `app = LENAPI()` and a configured `auth` callable that verifies the request and returns identity claims.
+
+| Middleware | Configuration example |
+| --- | --- |
+| `RateLimitMiddleware` | `app.add_middleware(RateLimitMiddleware, auth=auth, limits={"minute": 60})` |
+| `QuotaMiddleware` | `app.add_middleware(QuotaMiddleware, auth=auth, limits={"daily": 100, "weekly": 500, "monthly": 2000})` |
+| `SubscriptionMiddleware` | `app.add_middleware(SubscriptionMiddleware, auth=auth, allowed_plans=["premium"])` |
+| `TrustedDeviceMiddleware` | `app.add_middleware(TrustedDeviceMiddleware, auth=auth, exclude_paths=["/login", "/device/verify"])` |
+| `AllowDeviceMiddleware` | `app.add_middleware(AllowDeviceMiddleware, allowed_devices=["desktop"], allowed_browsers=["Chrome"])` |
+| `DeviceDetectionMiddleware` | `app.add_middleware(DeviceDetectionMiddleware)` |
+| `TenantAuthMiddleware` | `app.add_middleware(TenantAuthMiddleware, auth=auth, authorize=check_membership)` |
+| `SessionMiddleware` | `app.add_middleware(SessionMiddleware, auth=session, required=True)` |
+| `ThreatDetectionMiddleware` | `app.add_middleware(ThreatDetectionMiddleware, mode="monitor", sink=record_event)` |
+| `AnomalyDetectionMiddleware` | `app.add_middleware(AnomalyDetectionMiddleware, requests_per_minute=120)` |
+| `RiskScoreMiddleware` | `app.add_middleware(RiskScoreMiddleware, mode="monitor", threshold=3)` |
+| `BehaviorAnalysisMiddleware` | `app.add_middleware(BehaviorAnalysisMiddleware, auth=auth, requests_per_minute=120)` |
+| `PromptInjectionMiddleware` | `app.add_middleware(PromptInjectionMiddleware, mode="monitor")` |
+| `CircuitBreakerMiddleware` | `app.add_middleware(CircuitBreakerMiddleware, failure_threshold=5, reset_seconds=30)` |
+| `CacheMiddleware` | `app.add_middleware(CacheMiddleware, ttl=60)` |
+| `ETagMiddleware` | `app.add_middleware(ETagMiddleware)` |
+| `ProfilingMiddleware` | `app.add_middleware(ProfilingMiddleware, sink=record_event)` |
+| `DatabaseQueryLogMiddleware` | `app.add_middleware(DatabaseQueryLogMiddleware, sink=record_queries)` |
+| `AIUsageMiddleware` | `app.add_middleware(AIUsageMiddleware, sink=record_event)` |
+| `GeolocationMiddleware` | `app.add_middleware(GeolocationMiddleware, resolver=lookup_ip)` |
+| `LocaleMiddleware` | `app.add_middleware(LocaleMiddleware, default="en")` |
+| `TimezoneMiddleware` | `app.add_middleware(TimezoneMiddleware, default="UTC")` |
+| `PrometheusMiddleware` | `app.add_middleware(PrometheusMiddleware, auth=auth, path="/metrics")` |
+| `BrotliMiddleware` | `app.add_middleware(BrotliMiddleware, minimum_size=500)` |
+
+Install Brotli with `python -m pip install 'lenapi[brotli]'`. Redis requires `lenapi[redis]`.
+
+### Storage, quotas and subscriptions
+
+Stateful policies default to `storage="cache"`, using `app.cache`. The default cache is process-local. Set `CACHE_BACKEND="redis"` and `REDIS_URL` in settings or choose `storage="redis"` with a Redis URL configured on the app. `storage="database"` uses the framework security-store table and requires the database migration. Run `python lenora.py migration` and `python lenora.py migrate` before serving traffic.
+
+```python
+app.add_middleware(
+    QuotaMiddleware, auth=auth, storage="redis", timezone="Africa/Lagos",
+    limits={"daily": 100, "weekly": 500, "monthly": 2000},
+    anonymous_limits={"daily": 10},
+)
+```
+
+Quotas count requests per verified `sub` by default. Set `identity_field` to change the claim. Anonymous limits use the ASGI client address; configure your trusted proxy correctly. Weeks start Monday in the selected timezone. Counters are atomic per period; rejected requests can consume an earlier period's counter. Rate limits return 429 with Retry-After.
+
+Store subscription state in your payment handler after verifying payment.
+
+```python
+await app.subscriptions.set(user_id, plan="premium", status="active", expires_at=expires_at, storage="redis")
+
+app.add_middleware(
+    QuotaMiddleware, auth=auth, storage="redis", subscription_storage="redis",
+    plans={"free": {"daily": 10}, "premium": {"daily": 1000, "weekly": 5000}},
+)
+```
+
+Subscription dates must be timezone-aware. A subscription middleware can use a custom `resolver(user_id)` returning a subscription record. The application owns payment processing and renewals.
+
+### Router policies
+
+```python
+from lenapi import Router
+
+premium = Router(
+    prefix="/premium", auth=auth, allowed_plans=["premium"],
+    require_active_subscription=True, subscription_storage="redis",
+    require_trusted_device=True, allowed_devices=["desktop", "tablet"],
+    allow_multiple_sessions=True,
+)
+
+@premium.get("/report")
+async def report():
+    return {"ok": True}
+
+app.include_router(premium)
+```
+
+Router policies run after route authentication. Empty device allowlists allow all. Browser and OS information can be spoofed and is not proof of a trusted device.
+
+### Trusted-device login
+
+Register the middleware and exclude the exact public login and verification paths. Configure a shared `LENAPI_OTP_SECRET` of at least 32 bytes when device storage is shared. Configure an alert callback `alert(user_id, event)` if needed.
+
+```python
+app.add_middleware(
+    TrustedDeviceMiddleware, auth=auth, storage="redis",
+    exclude_paths=["/login", "/device/verify"], max_devices=3,
+    allow_multiple_sessions=False, otp_digits=6, otp_minutes=10,
+    otp_attempts=3, challenge_ttl=600, resend_cooldown=60,
+)
+```
+
+After validating primary credentials in your login handler, call `await app.devices.begin_login(user_id=user.id, request=request, send_otp=send_code)`. The delivery callback receives the user ID and code. For an unknown device, store the returned `pending_token` in a Secure, HttpOnly cookie and send only the challenge ID and expiry to the client. In the verification handler call `await app.devices.verify(challenge_id=challenge_id, token=otp, pending_token=request.cookies["pending_device"])`. A successful result includes `user_id`, `device_token` and `device_session`. Set the device token in a Secure, HttpOnly cookie and issue the final JWT with `claims={"device_session": result["device_session"]}`. For an already trusted device, `begin_login` returns `device_token` and `device_session` directly. Clear the pending cookie after verification. Protect login and verification against CSRF and rate-limit attempts.
+
+With single-session policy, middleware checks the verified `device_session` claim against the latest login. Any routes outside device enforcement need their own session-revocation checks. Use `await app.devices.list(user_id=...)`, `revoke(user_id=..., device_id=...)` and `history(user_id=...)` in authenticated handlers. Always derive the user ID from verified identity.
+
+### Request information and callbacks
+
+Read `request.device`, `request.locale`, `request.timezone` or `request.state` after their middleware runs. Geolocation requires an application-provided IP resolver. Tenant authorization calls `authorize(user_id, tenant_id)`; scope database queries to the authorized tenant in application code. AI usage is reported by setting `request.state["ai_usage"]` in the handler and is sent to the configured sink.
+
+Cache middleware stores only explicitly public GET responses without credentials or cookies. Return `Cache-Control: public, max-age=60` to opt a response into caching. Database query logs contain operation and timing, not SQL parameters. Prometheus metrics and circuit-breaker state are process-local.
+
+Threat, risk, behavior and prompt screening use limited heuristics. Start in monitor mode and review false positives. Prompt screening does not replace application authorization or safe AI tool permissions. Session middleware resolves the supplied session authenticator; create and revoke sessions with the existing session authentication API.
 
 ## License
 

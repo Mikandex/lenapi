@@ -50,6 +50,7 @@ class UploadFile:
         self.content_type = content_type
         self.size = len(data)
         self._data = data
+        self.upload_directory: str | None = None
         self.media_root = Path(media_root).expanduser().resolve() if media_root is not None else None
         self.private_media_root = (
             Path(private_media_root).expanduser().resolve()
@@ -128,7 +129,7 @@ class UploadFile:
 
     async def save(
         self,
-        directory: str | Path = "",
+        directory: str | Path | None = None,
         *,
         type: str | None = "image",
         keep_filename: bool = False,
@@ -138,6 +139,8 @@ class UploadFile:
         """Save an upload under public or private media storage.
 
         By default uploads are validated as images and get a generated name.
+        When File(field=...) binds an upload to a model field, its upload_to
+        directory is used unless directory is explicitly supplied.
         Set ``type`` to an extension such as ``"pdf"`` or ``"doc"`` to allow
         that document type, or ``None`` to allow any file type. Set
         ``keep_filename=True`` to retain the sanitized uploaded filename. Set
@@ -199,6 +202,8 @@ class UploadFile:
         else:
             raise ValueError("type must be an extension such as 'pdf', 'doc', 'image', or None")
 
+        if directory is None:
+            directory = self.upload_directory or ""
         directory_path = self._directory(root, directory)
         safe_name = self._safe_name(self.filename) if keep_filename else f"{uuid.uuid4().hex}{extension}"
         return await self._write(directory_path, safe_name, private=private)
@@ -264,6 +269,23 @@ class Request:
             if private_media_root is not None else None
         )
         self._body: bytes | None = None
+
+    @property
+    def state(self):
+        """Request-scoped state populated by configured middleware."""
+        return self.scope.setdefault("state", {})
+
+    @property
+    def device(self):
+        return self.state.get("device")
+
+    @property
+    def locale(self):
+        return self.state.get("locale")
+
+    @property
+    def timezone(self):
+        return self.state.get("timezone")
 
     @property
     def method(self) -> str:

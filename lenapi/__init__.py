@@ -9,7 +9,7 @@ if sys.version_info < (3, 11):
         "on 2026-10-01 and is no longer supported."
     )
 
-__version__ = "0.1.4.10"
+__version__ = "1.0.0"
 
 
 def __getattr__(name: str):
@@ -65,6 +65,8 @@ from .models import (
     SET_NULL,
     StringField,
     Sum,
+    StdDev,
+    Variance,
     TextField,
     TimeField,
     URLField,
@@ -75,11 +77,29 @@ from .models import (
     protected,
 )
 from .request import Request, UploadFile
-from .middleware import CORSMiddleware, DocsAuthMiddleware, GZipMiddleware, RequestIDMiddleware, TimingMiddleware
+from .middleware import (
+    CORSMiddleware, DocsAuthMiddleware, GZipMiddleware, RequestIDMiddleware, TimingMiddleware,
+    AccessLogMiddleware, AuditMiddleware, ConcurrencyLimitMiddleware, IdempotencyMiddleware,
+    MetricsMiddleware, PIIRedactionMiddleware, TimeoutMiddleware, TokenRevocationMiddleware,
+    MemoryMiddlewareStore, jwt_identity, redact_pii, revoke_token,
+)
 from .service import Cache, Faker, Ollama, OpenAI, WebSocket, WebSocketConnection, WebSocketDisconnect, WebSocketService
-from .response import HTTPException, JSONResponse, Response
+from .policies import (
+    RateLimitMiddleware, QuotaMiddleware, CircuitBreakerMiddleware, CacheMiddleware,
+    DatabaseQueryLogMiddleware, ThreatDetectionMiddleware, AnomalyDetectionMiddleware,
+    RiskScoreMiddleware, BehaviorAnalysisMiddleware, PromptInjectionMiddleware,
+    ProfilingMiddleware, ETagMiddleware, SessionMiddleware, TenantAuthMiddleware,
+    AIUsageMiddleware, DeviceDetectionMiddleware, GeolocationMiddleware,
+    LocaleMiddleware, TimezoneMiddleware, PrometheusMiddleware, BrotliMiddleware,
+    SubscriptionMiddleware, SubscriptionService,
+)
+from .devices import TrustedDeviceMiddleware
+from .policies import AllowDeviceMiddleware
+from .response import FileResponse, HTTPException, JSONResponse, RedirectResponse, Response
 from .sentinels import UNSET
+from .otp import OTPService
 from .security import (
+    generate_otp,
     APIKeyAuth,
     BasicAuth,
     CSRFProtect,
@@ -108,7 +128,17 @@ from . import model
 __all__ = [
     "Application", "LENAPI", "Router", "Depends", "BackgroundTasks", "BackgroundQueue", "Cache", "Faker", "OpenAI", "Ollama", "CORSMiddleware", "DocsAuthMiddleware", "GZipMiddleware", "RequestIDMiddleware", "TimingMiddleware", "require_role", "require_permission", "require_owner", "Database", "AsyncDatabase", "transaction", "signals", "MongoDatabase", "MongoDocument", "MultipleDocumentsFound", "Body", "File", "Model", "AdminUser", "AutoField", "logger", "get_logger", "WebSocket", "WebSocketConnection", "WebSocketDisconnect", "WebSocketService",
     "IntegerField", "PositiveIntegerField", "BigIntField", "BigIntegerField", "PositiveBigIntegerField", "DecimalField", "StringField", "EmailField", "IPField", "PhoneField", "TextField", "UUIDField", "ImageField", "FileField", "FileImageField", "URLField", "BooleanField", "FloatField", "User",
-    "DateTimeField", "DateField", "TimeField", "DurationField", "JSONField", "ForeignKeyField", "OneToOneField", "OneToManyField", "ManyToManyField", "Count", "Sum", "Min", "Max", "Avg", "Request", "UploadFile", "Response", "JSONResponse",
+    "DateTimeField", "DateField", "TimeField", "DurationField", "JSONField", "ForeignKeyField", "OneToOneField", "OneToManyField", "ManyToManyField", "Count", "Sum", "Min", "Max", "Avg", "StdDev", "Variance", "Request", "UploadFile", "Response", "JSONResponse", "FileResponse", "RedirectResponse",
     "HTTPException", "JWTAuth", "APIKeyAuth", "BasicAuth", "CSRFProtect", "SessionAuth", "OpaqueBearerAuth", "HMACAuth", "OIDCAuth", "WebhookAuth", "hmac_request_signature", "session_auth", "opaque_bearer_auth", "hmac_auth", "oidc_auth", "webhook_auth", "create_authenticator", "authentication", "SocialAuth", "hash_password", "verify_password", "make_password", "check_password", "make_api_key", "hash_api_key", "UNSET", "model", "CASCADE", "SET_NULL", "PROTECT", "cascade", "null", "protected",
-    "graphql", "soap",
+    "AccessLogMiddleware", "AuditMiddleware", "ConcurrencyLimitMiddleware", "IdempotencyMiddleware",
+    "MetricsMiddleware", "PIIRedactionMiddleware", "TimeoutMiddleware", "TokenRevocationMiddleware",
+    "MemoryMiddlewareStore", "jwt_identity", "redact_pii", "revoke_token",
+    "RateLimitMiddleware", "QuotaMiddleware", "CircuitBreakerMiddleware", "CacheMiddleware",
+    "DatabaseQueryLogMiddleware", "ThreatDetectionMiddleware", "AnomalyDetectionMiddleware",
+    "RiskScoreMiddleware", "BehaviorAnalysisMiddleware", "PromptInjectionMiddleware",
+    "ProfilingMiddleware", "ETagMiddleware", "SessionMiddleware", "TenantAuthMiddleware",
+    "AIUsageMiddleware", "DeviceDetectionMiddleware", "GeolocationMiddleware",
+    "LocaleMiddleware", "TimezoneMiddleware", "PrometheusMiddleware", "BrotliMiddleware",
+    "SubscriptionMiddleware", "SubscriptionService", "TrustedDeviceMiddleware", "AllowDeviceMiddleware",
+    "generate_otp", "OTPService", "graphql", "soap",
 ]

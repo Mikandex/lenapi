@@ -395,3 +395,22 @@ class CORSMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_cors)
+
+# Production controls are available alongside the built-in middleware.
+from .production_middleware import (
+    AccessLogMiddleware, AuditMiddleware, ConcurrencyLimitMiddleware,
+    IdempotencyMiddleware, MetricsMiddleware, PIIRedactionMiddleware,
+    TimeoutMiddleware, TokenRevocationMiddleware, MemoryMiddlewareStore,
+    jwt_identity, redact_pii, revoke_token,
+)
+
+from .policies import (
+    RateLimitMiddleware, QuotaMiddleware, CircuitBreakerMiddleware, CacheMiddleware,
+    DatabaseQueryLogMiddleware, ThreatDetectionMiddleware, AnomalyDetectionMiddleware,
+    RiskScoreMiddleware, BehaviorAnalysisMiddleware, PromptInjectionMiddleware,
+    ProfilingMiddleware, ETagMiddleware, SessionMiddleware, TenantAuthMiddleware,
+    AIUsageMiddleware, DeviceDetectionMiddleware, GeolocationMiddleware,
+    LocaleMiddleware, TimezoneMiddleware, PrometheusMiddleware, BrotliMiddleware,
+    SubscriptionMiddleware, AllowDeviceMiddleware,
+)
+from .devices import TrustedDeviceMiddleware

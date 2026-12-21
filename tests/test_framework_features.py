@@ -133,6 +133,177 @@ def make_app(**kwargs):
     return Application(database=Database("sqlite://"), security_storage="memory", **kwargs)
 
 
+def test_status_specific_responses_and_router_openapi():
+    class Success(BaseModel):
+        name: str
+
+    class Error(BaseModel):
+        message: str
+
+    app = make_app()
+    router = Router()
+
+    @router.post("/users", response_model=Success, responses={201: Success, 400: Error})
+    async def create_user(name: str):
+        if not name:
+            return 400, {"message": "Required", "private": "hidden"}
+        return 201, {"name": name, "private": "hidden"}
+
+    @router.get("/bad", responses={400: Error})
+    def bad():
+        return 400, {"wrong": True}
+
+    @router.get("/malformed")
+    def malformed():
+        return 999, {}
+
+    app.include_router(router)
+    assert json_request(app, "/users", method="POST", query=b"name=Ada")[::2] == (201, {"name": "Ada"})
+    assert json_request(app, "/users", method="POST", query=b"name=")[::2] == (400, {"message": "Required"})
+    assert json_request(app, "/bad")[0] == 500
+    assert json_request(app, "/malformed")[0] == 500
+    responses = json_request(app, "/openapi.json")[2]["paths"]["/users"]["post"]["responses"]
+    assert "201" in responses and "400" in responses
+    assert responses["400"]["content"]["application/json"]["schema"]
+    app.database.close()
+
+
+def test_custom_response_subclass_and_invalid_declarations():
+    from lenapi import JSONResponse, FileResponse
+
+    class ErrorResponse(JSONResponse):
+        def __init__(self, message):
+            super().__init__({"message": message}, status_code=400)
+
+    app = make_app()
+
+    @app.get("/error")
+    def error():
+        return ErrorResponse("Invalid")
+
+    assert json_request(app, "/error")[::2] == (400, {"message": "Invalid"})
+    with pytest.raises(ValueError, match="responses must map"):
+        @app.get("/invalid", responses={999: dict})
+        def invalid():
+            return {}
+    app.database.close()
+
+
+def test_date_field_automatic_dates_and_timezones():
+    from datetime import date, datetime
+    from zoneinfo import ZoneInfo
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from lenapi import DateField, Model
+
+    class DateOptionsRecord(Model):
+        name = lenapi.StringField()
+        created = DateField(auto_now_add=True, timezone="Africa/Lagos")
+        updated = DateField(auto_now=True, timezone="Pacific/Auckland")
+        optional = DateField(auto_now_add=False, nullable=True)
+        legacy = DateField(auto_add_now=True)
+
+    engine = create_engine("sqlite://")
+    DateOptionsRecord.__table__.create(engine)
+    try:
+        with Session(engine) as session:
+            record = DateOptionsRecord(name="first")
+            session.add(record)
+            session.commit()
+            assert record.created == datetime.now(ZoneInfo("Africa/Lagos")).date()
+            assert record.updated == datetime.now(ZoneInfo("Pacific/Auckland")).date()
+            assert record.optional is None
+            record.updated = date(2000, 1, 1)
+            session.commit()
+            record.name = "second"
+            session.commit()
+            assert record.updated == datetime.now(ZoneInfo("Pacific/Auckland")).date()
+    finally:
+        engine.dispose()
+    with pytest.raises(ValueError, match="Unknown timezone"):
+        DateField(timezone="Invalid/Timezone")
+    with pytest.raises(ValueError, match="cannot be combined"):
+        DateField(auto_now=True, auto_now_add=True)
+    with pytest.raises(ValueError, match="cannot be combined"):
+        DateField(auto_now_add=True, default=date.today)
+    with pytest.raises(TypeError, match="auto_now_add"):
+        DateField(auto_now_add="yes")
+
+
+@pytest.mark.parametrize("email,valid", [
+    ("info@info", False),
+    ("info@example.", False),
+    ("info@.com", False),
+    ("info@-example.com", False),
+    ("info@example..com", False),
+    ("info@example.123", False),
+    ("a..b@example.com", False),
+    ("ifeanyi@maekandex.com.ng", True),
+    ("user+tag@example.com", True),
+    ("user@bücher.de", True),
+])
+def test_email_domain_validation(email, valid):
+    from lenapi.models import _valid_email_address
+
+    assert _valid_email_address(email) is valid
+
+
+@pytest.mark.parametrize("url,valid", [
+    ("hello", False),
+    ("https://hello", False),
+    ("www.hello", False),
+    ("https://example.x", False),
+    ("https://example..com", False),
+    ("https://example.com:99999", False),
+    ("https://example.com/path?q=one", True),
+    ("www.maekandex.com.ng", True),
+    ("http://localhost:8009", True),
+    ("http://127.0.0.1:8009", True),
+    ("https://bücher.de", True),
+])
+def test_url_host_validation(url, valid):
+    from lenapi.models import _valid_url
+
+    assert _valid_url(url) is valid
+
+
+def test_url_field_secured_requires_explicit_https():
+    from lenapi.models import _validate_instance
+
+    class SecureURLRecord(Model):
+        website = URLField(secured=True)
+        public_url = URLField()
+
+    _validate_instance(SecureURLRecord(
+        website="https://example.com", public_url="www.example.com"
+    ))
+    _validate_instance(SecureURLRecord(
+        website="HTTPS://example.com", public_url="http://example.com"
+    ))
+    for value in ("http://example.com", "www.example.com", "hello"):
+        with pytest.raises(HTTPException, match="HTTPS"):
+            _validate_instance(SecureURLRecord(website=value))
+    with pytest.raises(TypeError, match="secured"):
+        URLField(secured="yes")
+
+
+def test_phone_field_country_allowlist():
+    from lenapi.models import _validate_instance
+
+    class CountryPhoneRecord(Model):
+        phone = lenapi.PhoneField(countries=["+234", "+233"])
+        unrestricted = lenapi.PhoneField()
+
+    for phone in ("+2348099448550", "+233241234567"):
+        _validate_instance(CountryPhoneRecord(phone=phone, unrestricted="08099448550"))
+    for phone in ("+447911123456", "08099448550", "+234", "hello"):
+        with pytest.raises(HTTPException, match="allowed country code"):
+            _validate_instance(CountryPhoneRecord(phone=phone))
+    for countries in ([], ["234"], ["+0"], ["+1234"], " +234"):
+        with pytest.raises(ValueError, match="countries"):
+            lenapi.PhoneField(countries=countries)
+
+
 def test_lenapi_is_the_only_public_application_class():
     assert lenapi.LENAPI is LENAPI
     assert not hasattr(lenapi, "LenApi")
@@ -1044,6 +1215,11 @@ def test_relationship_loaders_async_filtered_and_all_queries(tmp_path):
                 fk_rows = await RelationStudentRecord.afilter(name="Ada").special("course_id").all(session=session)
                 assert fk_rows[0].course_id.name == "Python"
                 fk_all = await RelationStudentRecord.aget.all(session=session)
+                page = await RelationStudentRecord.aall().all(limit=1, offset=0, session=session)
+                assert [row.id for row in page] == [student.id]
+                assert page.pagination["total_count"] == 1
+                empty_page = await RelationStudentRecord.aall().all(limit=1, offset=1, session=session)
+                assert not empty_page
                 fk_all = await fk_all.aspecial("course", session=session)
                 assert fk_all[0].course.name == "Python"
                 one_to_one = await RelationProfileRecord.aget(id=profile.id).aspecial(
@@ -1405,3 +1581,126 @@ def test_custom_model_api_key_field_is_required_validated_and_used(monkeypatch):
     )
     assert result["api_key"] == "new-raw-key"
     assert created["key_digest"] == hash_api_key("new-raw-key")
+
+
+def test_relationship_changes_sync_and_async(tmp_path):
+    tables = [
+        RelationCourseRecord.__table__, RelationStudentRecord.__table__,
+        RelationProfileRecord.__table__, RelationTagRecord.__table__,
+        RelationStudentRecord.tags.property.secondary,
+    ]
+    db = Database(f"sqlite:///{tmp_path / 'relationship-changes.db'}")
+    Model.metadata.create_all(db.engine, tables=tables)
+    session = db.session()
+    token = set_current_session(session)
+    try:
+        first = RelationCourseRecord.create(name="First")
+        second = RelationCourseRecord.create(name="Second")
+        student = RelationStudentRecord.create(name="Ada", course_id=first.id)
+        other = RelationStudentRecord.create(name="Grace", course_id=second.id)
+        profile = RelationProfileRecord.create(student_id=student.id)
+        tag = RelationTagRecord.create(name="Python")
+        tag2 = RelationTagRecord.create(name="SQL")
+        student.course_id = second.id
+        student.save()
+        profile.student_id = other.id
+        profile.save()
+        student.tags.add(tag)
+        student.save()
+        student.tags = {tag2}
+        student.save()
+        assert {t.name for t in RelationStudentRecord.get.all().many("tags")[0].tags} == {"SQL"}
+        student.tags.discard(tag2)
+        student.save()
+        assert not student.tags
+        RelationCourseRecord.filter(id=first.id).batch("students").all()
+        first.students.append(student)
+        first.save()
+        assert student.course_id == first.id
+    finally:
+        reset_current_session(token)
+        session.close()
+        db.close()
+
+    async def run():
+        db = AsyncDatabase(f"sqlite+aiosqlite:///{tmp_path / 'relationship-changes-async.db'}")
+        async with db.engine.begin() as connection:
+            for table in tables:
+                await connection.run_sync(table.create)
+        try:
+            async with db.session() as session:
+                first = await RelationCourseRecord.acreate(session=session, name="First")
+                second = await RelationCourseRecord.acreate(session=session, name="Second")
+                student = await RelationStudentRecord.acreate(session=session, name="Ada", course_id=first.id)
+                other = await RelationStudentRecord.acreate(session=session, name="Grace", course_id=second.id)
+                profile = await RelationProfileRecord.acreate(session=session, student_id=student.id)
+                tag = await RelationTagRecord.acreate(session=session, name="Python")
+                tag2 = await RelationTagRecord.acreate(session=session, name="SQL")
+                student.course_id = second.id
+                await student.asave(session=session)
+                profile.student_id = other.id
+                await profile.asave(session=session)
+                rows = await RelationStudentRecord.afilter(id=student.id).many("tags").all(session=session)
+                student = rows[0]
+                student.tags.add(tag)
+                await student.asave(session=session)
+                student = (await RelationStudentRecord.afilter(id=student.id).many("tags").all(session=session))[0]
+                student.tags = {tag2}
+                await student.asave(session=session)
+                rows = await RelationStudentRecord.afilter(id=student.id).many("tags").all(session=session)
+                assert {t.name for t in rows[0].tags} == {"SQL"}
+                rows[0].tags.discard(tag2)
+                await rows[0].asave(session=session)
+                courses = await RelationCourseRecord.afilter(id=first.id).batch("students").all(session=session)
+                courses[0].students.append(student)
+                await courses[0].asave(session=session)
+                assert student.course_id == first.id
+        finally:
+            await db.close()
+    asyncio.run(run())
+
+
+def test_statistical_aggregates_sync_async(tmp_path):
+    from lenapi import StdDev, Variance
+    from lenapi import model
+
+    assert model.StdDev is StdDev and model.Variance is Variance
+    db = Database(f"sqlite:///{tmp_path / 'statistics.db'}")
+    FeatureRecord.__table__.create(db.engine)
+    session = db.session()
+    token = set_current_session(session)
+    try:
+        for name, amount, group in [("A", 2, "x"), ("B", 4, "x"), ("C", 6, "y")]:
+            FeatureRecord.create(name=name, amount=Decimal(amount), group=group)
+        result = FeatureRecord.aggregate(sd=StdDev("amount"), var=Variance("amount"))
+        assert result["var"] == pytest.approx(8 / 3)
+        assert result["sd"] == pytest.approx((8 / 3) ** 0.5)
+        groups = FeatureRecord.aggregate(group_by="group", var=Variance("amount"))
+        assert {r["group"]: r["var"] for r in groups} == pytest.approx({"x": 1, "y": 0})
+        assert FeatureRecord.filter(name="missing").aggregate(var=Variance("amount"))["var"] is None
+        with pytest.raises(ValueError, match="numeric"):
+            FeatureRecord.aggregate(var=Variance("name"))
+    finally:
+        reset_current_session(token)
+        session.close()
+        db.close()
+
+    async def run():
+        db = AsyncDatabase(f"sqlite+aiosqlite:///{tmp_path / 'statistics-async.db'}")
+        async with db.engine.begin() as connection:
+            await connection.run_sync(FeatureRecord.__table__.create)
+        try:
+            async with db.session() as session:
+                for name, amount in [("A", 2), ("B", 4)]:
+                    await FeatureRecord.acreate(session=session, name=name, amount=Decimal(amount))
+                result = await FeatureRecord.aaggregate(
+                    session=session, sd=StdDev("amount"), var=Variance("amount")
+                )
+                assert result == pytest.approx({"sd": 1, "var": 1})
+                result = await FeatureRecord.afilter(name="A").aggregate(
+                    session=session, sd=StdDev("amount")
+                )
+                assert result["sd"] == 0
+        finally:
+            await db.close()
+    asyncio.run(run())

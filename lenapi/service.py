@@ -13,6 +13,7 @@ from .dependencies import Depends
 from .concurrency import call_sync_or_async
 from .request import Request
 from .response import HTTPException
+from .ttl_store import BoundedTTLDict
 
 
 class WebSocketDisconnect(Exception):
@@ -374,17 +375,17 @@ class WebSocketService:
         if room_full:
             await websocket.close(code=close_code, reason=close_reason)
             return
-        if self.type in {"video", "chat_video"}:
-            if existing_peers:
-                for peer in existing_peers:
-                    try:
-                        await peer.send_json({"type": "peer_joined"})
-                    except (WebSocketDisconnect, OSError, RuntimeError):
-                        pass
-                await websocket.send_json({"type": "joined"})
-            else:
-                await websocket.send_json({"type": "waiting"})
         try:
+            if self.type in {"video", "chat_video"}:
+                if existing_peers:
+                    for peer in existing_peers:
+                        try:
+                            await peer.send_json({"type": "peer_joined"})
+                        except (WebSocketDisconnect, OSError, RuntimeError):
+                            pass
+                    await websocket.send_json({"type": "joined"})
+                else:
+                    await websocket.send_json({"type": "waiting"})
             while True:
                 message = await self._receive_message(websocket)
                 if message is None:  # heartbeat response
@@ -678,10 +679,10 @@ class Cache:
     """JSON-value cache with memory, database, and optional Redis backends."""
 
     def __init__(self, backend: str = "memory", *, engine=None, redis_url: str | None = None,
-                 prefix: str = "cache:") -> None:
+                 prefix: str = "cache:", max_entries: int = 100_000) -> None:
         self.backend = backend.lower()
         self.prefix = prefix
-        self._values: dict[str, tuple[float | None, str]] = {}
+        self._values = BoundedTTLDict(max_entries)
         self._lock = threading.RLock()
         self._store = None
         if self.backend == "database":
@@ -733,6 +734,37 @@ class Cache:
         expires_at = None if ttl is None else time.monotonic() + ttl
         with self._lock:
             self._values[full_key] = (expires_at, raw)
+
+    async def increment(self, key: str, window_seconds: int):
+        """Atomically increment a fixed-window counter."""
+        if isinstance(window_seconds, bool) or not isinstance(window_seconds, int) or window_seconds < 1:
+            raise ValueError("window_seconds must be a positive integer")
+        full_key = self.prefix + str(key)
+        if self._store is not None:
+            return await self._store.increment(full_key, window_seconds)
+        now = time.monotonic()
+        with self._lock:
+            expires, raw = self._values.get(full_key, (None, "0"))
+            if expires is None or expires <= now:
+                expires, raw = now + window_seconds, "0"
+            count = int(raw) + 1
+            self._values[full_key] = (expires, str(count))
+            return count, max(1, math.ceil(expires - now))
+
+    async def claim(self, key: str, ttl: int):
+        """Atomically reserve a key; return zero if acquired."""
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
+            raise ValueError("ttl must be a positive integer")
+        full_key = self.prefix + str(key)
+        if self._store is not None:
+            return await self._store.claim(full_key, ttl)
+        now = time.monotonic()
+        with self._lock:
+            entry = self._values.get(full_key)
+            if entry and (entry[0] is None or entry[0] > now):
+                return max(1, math.ceil(entry[0] - now)) if entry[0] else 1
+            self._values[full_key] = (now + ttl, "1")
+            return 0
 
     async def delete(self, key: str) -> None:
         """Delete a cached key if it exists."""

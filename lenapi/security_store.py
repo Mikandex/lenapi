@@ -2,6 +2,7 @@
 
 import hashlib
 import asyncio
+import threading
 import time
 
 from sqlalchemy import Integer, String, case, cast, delete, insert, select, update
@@ -20,12 +21,54 @@ class DatabaseSecurityStore:
 
     def __init__(self, engine) -> None:
         self.engine = engine
+        self._cleanup_lock = threading.Lock()
+        self._next_cleanup = time.monotonic() + 300
+
+    def _cleanup_expired(self, batch_size=1000, max_batches=10) -> int:
+        """Delete expired rows in bounded transactions."""
+        now = time.time()
+        removed = 0
+        for _ in range(max_batches):
+            with self.engine.begin() as connection:
+                keys = connection.execute(
+                    select(SECURITY_STORE_TABLE.c.key)
+                    .where(SECURITY_STORE_TABLE.c.expires_at <= now)
+                    .limit(batch_size)
+                ).scalars().all()
+                if not keys:
+                    break
+                result = connection.execute(delete(SECURITY_STORE_TABLE).where(
+                    SECURITY_STORE_TABLE.c.key.in_(keys),
+                    SECURITY_STORE_TABLE.c.expires_at <= now,
+                ))
+                removed += result.rowcount
+            if len(keys) < batch_size:
+                break
+        return removed
+
+    def _maybe_cleanup(self) -> None:
+        if time.monotonic() < self._next_cleanup or not self._cleanup_lock.acquire(blocking=False):
+            return
+        try:
+            if time.monotonic() >= self._next_cleanup:
+                removed = self._cleanup_expired()
+                self._next_cleanup = time.monotonic() + (60 if removed >= 10_000 else 300)
+        finally:
+            self._cleanup_lock.release()
+
+    async def cleanup_expired(self) -> int:
+        """Remove up to 10,000 expired records for an explicit scheduled cleanup."""
+        try:
+            return await asyncio.to_thread(self._cleanup_expired)
+        except Exception as exc:
+            raise SecurityStoreUnavailable("Database security storage is unavailable") from exc
 
     @staticmethod
     def _key(key: str) -> str:
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
     def _upsert(self, key: str, value: str | None, expires_at: float | None) -> None:
+        self._maybe_cleanup()
         digest = self._key(key)
         values = {"value": value, "expires_at": expires_at}
         dialect = self.engine.dialect.name
@@ -58,6 +101,7 @@ class DatabaseSecurityStore:
             connection.execute(statement)
 
     def _get(self, key: str) -> str | None:
+        self._maybe_cleanup()
         digest = self._key(key)
         now = time.time()
         with self.engine.begin() as connection:
@@ -68,7 +112,10 @@ class DatabaseSecurityStore:
             if row is None:
                 return None
             if row.expires_at is not None and row.expires_at <= now:
-                connection.execute(delete(SECURITY_STORE_TABLE).where(SECURITY_STORE_TABLE.c.key == digest))
+                connection.execute(delete(SECURITY_STORE_TABLE).where(
+                    SECURITY_STORE_TABLE.c.key == digest,
+                    SECURITY_STORE_TABLE.c.expires_at <= now,
+                ))
                 return None
             return row.value
 
@@ -84,6 +131,7 @@ class DatabaseSecurityStore:
             ))
 
     def _claim(self, key: str, ttl: int) -> int:
+        self._maybe_cleanup()
         if ttl <= 0:
             raise ValueError("ttl must be a positive number of seconds")
         digest = self._key(key)
@@ -106,6 +154,7 @@ class DatabaseSecurityStore:
             return max(1, int(expires_at - time.time() + 0.999)) if expires_at is not None else 0
 
     def _increment(self, key: str, window_seconds: int) -> tuple[int, int]:
+        self._maybe_cleanup()
         if isinstance(window_seconds, bool) or not isinstance(window_seconds, int) or window_seconds <= 0:
             raise ValueError("window_seconds must be a positive integer")
         digest = self._key(key)
@@ -256,23 +305,61 @@ class MongoSecurityStore:
     def __init__(self, mongodb) -> None:
         self.mongodb = mongodb
         self.collection = mongodb.collection(project_object_name("lenapi_security_store"))
+        self._cleanup_lock = threading.Lock()
+        self._next_cleanup = time.monotonic() + 300
+
+    def _cleanup_expired(self, batch_size=1000, max_batches=10) -> int:
+        now = time.time()
+        removed = 0
+        for _ in range(max_batches):
+            keys = [row["_id"] for row in self.collection.find(
+                {"expires_at": {"$lte": now}}, {"_id": 1}
+            ).limit(batch_size)]
+            if not keys:
+                break
+            result = self.collection.delete_many({
+                "_id": {"$in": keys}, "expires_at": {"$lte": now}
+            })
+            removed += result.deleted_count
+            if len(keys) < batch_size:
+                break
+        return removed
+
+    def _maybe_cleanup(self) -> None:
+        if time.monotonic() < self._next_cleanup or not self._cleanup_lock.acquire(blocking=False):
+            return
+        try:
+            if time.monotonic() >= self._next_cleanup:
+                removed = self._cleanup_expired()
+                self._next_cleanup = time.monotonic() + (60 if removed >= 10_000 else 300)
+        finally:
+            self._cleanup_lock.release()
+
+    async def cleanup_expired(self) -> int:
+        """Remove up to 10,000 expired records for an explicit scheduled cleanup."""
+        try:
+            return await asyncio.to_thread(self._cleanup_expired)
+        except Exception as exc:
+            raise SecurityStoreUnavailable("MongoDB security storage is unavailable") from exc
 
     @staticmethod
     def _key(key: str) -> str:
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
     def _get(self, key: str) -> str | None:
+        self._maybe_cleanup()
         digest = self._key(key)
         row = self.collection.find_one({"_id": digest})
         if row is None:
             return None
         expires_at = row.get("expires_at")
         if expires_at is not None and expires_at <= time.time():
-            self.collection.delete_one({"_id": digest})
+            self.collection.delete_one({"_id": digest, "expires_at": {"$lte": time.time()}})
             return None
         return row.get("value")
 
     def _set(self, key: str, value: str, ttl: int | None = None) -> None:
+        self._maybe_cleanup()
         if ttl is not None and ttl <= 0:
             raise ValueError("ttl must be a positive number of seconds")
         expires_at = time.time() + ttl if ttl is not None else None
@@ -286,6 +373,7 @@ class MongoSecurityStore:
         self.collection.delete_one({"_id": self._key(key)})
 
     def _claim(self, key: str, ttl: int) -> int:
+        self._maybe_cleanup()
         if ttl <= 0:
             raise ValueError("ttl must be a positive number of seconds")
         digest = self._key(key)
@@ -305,6 +393,7 @@ class MongoSecurityStore:
             return max(1, int(row["expires_at"] - time.time() + 0.999))
 
     def _increment(self, key: str, window_seconds: int) -> tuple[int, int]:
+        self._maybe_cleanup()
         if isinstance(window_seconds, bool) or not isinstance(window_seconds, int) or window_seconds <= 0:
             raise ValueError("window_seconds must be a positive integer")
         now = time.time()

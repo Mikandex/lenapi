@@ -10,6 +10,10 @@ import uuid
 from collections.abc import Callable
 
 from sqlalchemy import and_, or_, select, update
+from sqlalchemy.exc import IntegrityError
+import hashlib
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from .models import BACKGROUND_JOBS_TABLE
 from .models import (
@@ -136,6 +140,7 @@ class BackgroundQueue:
         self.retry_delay = float(retry_delay)
         self.lease_seconds = float(lease_seconds)
         self._tasks: dict[str, Callable] = {}
+        self._schedules = {}
         self.queue_name = queue_name
         self._memory_jobs = _MEMORY_QUEUE_JOBS.setdefault(queue_name, {})
         self._stream = f"lenapi:jobs:{queue_name}"
@@ -161,12 +166,117 @@ class BackgroundQueue:
             return function
         return register
 
+    def every(self, *, seconds=0, minutes=0, hours=0, days=0,
+              name=None, run_immediately=False, args=(), kwargs=None):
+        """Register an interval job with `@queue.every(minutes=5)`."""
+        units = (seconds, minutes, hours, days)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float))
+               or not math.isfinite(v) or v < 0 for v in units):
+            raise ValueError("Schedule intervals must be finite non-negative numbers")
+        interval = seconds + minutes * 60 + hours * 3600 + days * 86400
+        if interval < 1:
+            raise ValueError("Schedule interval must be at least one second")
+        def register(function):
+            task_name = name or f"{function.__module__}.{function.__name__}"
+            self.task(task_name)(function)
+            if task_name in self._schedules:
+                raise ValueError(f"Schedule {task_name!r} already registered")
+            now = time.time()
+            self._schedules[task_name] = {
+                "interval": interval, "next_due": now if run_immediately else
+                (math.floor(now / interval) + 1) * interval,
+                "args": tuple(args), "kwargs": dict(kwargs or {}),
+            }
+            return function
+        return register
+
+    def daily_at(self, at: str, *, timezone="UTC", name=None, args=(), kwargs=None):
+        """Register a daily local-time job, for example @queue.daily_at("09:00")."""
+        try:
+            clock = datetime.strptime(at, "%H:%M").time()
+            zone = ZoneInfo(timezone)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ValueError("Use HH:MM and a valid IANA timezone") from exc
+
+        def next_time(now):
+            local = datetime.fromtimestamp(now, zone)
+            candidate = datetime.combine(local.date(), clock, tzinfo=zone)
+            if candidate.timestamp() <= now:
+                candidate = datetime.combine(local.date() + timedelta(days=1), clock, tzinfo=zone)
+            return candidate.timestamp()
+
+        def register(function):
+            task_name = name or f"{function.__module__}.{function.__name__}"
+            self.task(task_name)(function)
+            if task_name in self._schedules:
+                raise ValueError(f"Schedule {task_name!r} already registered")
+            self._schedules[task_name] = {
+                "daily": True, "next_time": next_time, "next_due": next_time(time.time()),
+                "args": tuple(args), "kwargs": dict(kwargs or {}),
+            }
+            return function
+        return register
+
+    def cron(self, expression: str, *, timezone="UTC", name=None, args=(), kwargs=None):
+        """Register a five-field cron schedule with the background worker."""
+        from .cron import CronExpression
+        cron = CronExpression(expression, timezone)
+        next_due = cron.next_after(time.time())
+
+        def register(function):
+            task_name = name or f"{function.__module__}.{function.__name__}"
+            self.task(task_name)(function)
+            if task_name in self._schedules:
+                raise ValueError(f"Schedule {task_name!r} already registered")
+            self._schedules[task_name] = {
+                "daily": True, "next_time": cron.next_after, "next_due": next_due,
+                "args": tuple(args), "kwargs": dict(kwargs or {}),
+            }
+            return function
+        return register
+
+    async def schedule_due(self, *, now=None) -> int:
+        """Enqueue due intervals once per time slot across workers.
+
+        Missed intervals are skipped. Intervals are aligned to Unix time.
+        """
+        now = time.time() if now is None else now
+        count = 0
+        for name, schedule in self._schedules.items():
+            if now < schedule["next_due"]:
+                continue
+            if schedule.get("daily"):
+                slot = schedule["next_due"]
+                raw = f"{self.queue_name}:{name}:daily:{slot}".encode()
+                next_due = schedule["next_time"](now)
+            else:
+                interval = schedule["interval"]
+                slot = math.floor(now / interval)
+                raw = f"{self.queue_name}:{name}:{interval}:{slot}".encode()
+                next_due = (slot + 1) * interval
+            # Stable job IDs allow database uniqueness to coordinate workers.
+            job_id = hashlib.sha256(raw).hexdigest()[:32]
+            try:
+                result = await self._enqueue(name, schedule["args"], schedule["kwargs"],
+                                             0, job_id=job_id)
+            except IntegrityError:
+                if self.backend == "redis" or await self.status(job_id) is None:
+                    raise
+            else:
+                if result is not None:
+                    count += 1
+            schedule["next_due"] = next_due
+        return count
+
     async def enqueue(self, task_name: str, *args, delay_seconds: float = 0, **kwargs) -> str:
         """Queue a named task and return its job ID.
 
         ``delay_seconds`` sets the earliest time the job can be claimed. It is
         queue metadata and is not passed to the registered task function.
         """
+        return await self._enqueue(task_name, args, kwargs, delay_seconds)
+
+    async def _enqueue(self, task_name, args, kwargs, delay_seconds, *, job_id=None):
         if not isinstance(task_name, str) or not task_name or len(task_name) > 200:
             raise ValueError("task_name must contain 1 to 200 characters")
         if (
@@ -178,12 +288,15 @@ class BackgroundQueue:
             raise ValueError("delay_seconds must be a finite, non-negative number")
         payload = {"args": args, "kwargs": kwargs}
         encoded = json.dumps(payload, separators=(",", ":"))
-        job_id = uuid.uuid4().hex
+        scheduled = job_id is not None
+        job_id = job_id or uuid.uuid4().hex
         now = time.time()
         available_at = now + delay_seconds
 
         if self.backend == "memory":
             with _MEMORY_QUEUE_LOCK:
+                if scheduled and job_id in self._memory_jobs:
+                    raise IntegrityError("duplicate scheduled job", None, None)
                 self._memory_jobs[job_id] = {
                     "job_id": job_id,
                     "task_name": task_name,
@@ -199,6 +312,27 @@ class BackgroundQueue:
             return job_id
 
         if self.backend == "redis":
+            if scheduled:
+                # Atomically deduplicate and publish the scheduled job.
+                script = """
+                if not redis.call('SET', KEYS[3], '1', 'NX', 'EX', ARGV[5]) then
+                    return 0
+                end
+                local id = redis.call('XADD', KEYS[1], '*', 'job_id', ARGV[1],
+                    'task_name', ARGV[2], 'payload', ARGV[3], 'attempts', '0',
+                    'available_at', ARGV[4])
+                redis.call('HSET', KEYS[2], 'status', 'queued', 'attempts', '0',
+                    'task_name', ARGV[2], 'stream_id', id, 'last_error', '')
+                return 1
+                """
+                added = await self._redis.eval(
+                    script, 3, self._stream, self._redis_state_key(job_id),
+                    f"{self._stream}:scheduled:{job_id}", job_id, task_name,
+                    encoded, str(available_at), "604800",
+                )
+                if not added:
+                    return None
+                return job_id
             event_id = await self._redis.xadd(self._stream, {
                 "job_id": job_id,
                 "task_name": task_name,
@@ -428,6 +562,7 @@ class BackgroundQueue:
         if poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
         while stop_event is None or not stop_event.is_set():
+            await self.schedule_due()
             found_job = await self.run_once()
             if not found_job:
                 try:

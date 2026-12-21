@@ -7,6 +7,7 @@ import stat
 from collections.abc import Mapping
 from http.cookies import SimpleCookie
 from typing import Any
+from urllib.parse import quote, urlsplit
 import uuid
 
 
@@ -76,6 +77,30 @@ class Response:
         headers.append((b"content-length", str(len(self.body)).encode("ascii")))
         await send({"type": "http.response.start", "status": self.status_code, "headers": headers})
         await send({"type": "http.response.body", "body": self.body})
+
+
+class RedirectResponse(Response):
+    """Redirect to an HTTP(S) URL or an absolute local endpoint path."""
+
+    def __init__(self, url: str, *, status_code: int = 307,
+                 headers: Mapping[str, str] | None = None) -> None:
+        if status_code not in {301, 302, 303, 307, 308}:
+            raise ValueError("Redirect status must be 301, 302, 303, 307 or 308")
+        if not isinstance(url, str) or not url or any(ord(c) < 32 or ord(c) == 127 for c in url):
+            raise ValueError("Invalid redirect URL")
+        if "\\" in url or url.startswith("//"):
+            raise ValueError("Protocol-relative URLs and backslashes are not allowed")
+        parsed = urlsplit(url)
+        if parsed.scheme:
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
+                raise ValueError("Redirect must use an HTTP(S) URL without credentials")
+        elif not url.startswith("/") or parsed.netloc:
+            raise ValueError("Local redirect must start with a single slash")
+        if headers and any(key.lower() == "location" for key in headers):
+            raise ValueError("Set the redirect destination with url")
+        location = quote(url, safe="/:?#[]@!$&'()*+,;=%")
+        super().__init__(b"", status_code=status_code,
+                         headers={**(headers or {}), "location": location})
 
 
 class JSONResponse(Response):

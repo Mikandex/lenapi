@@ -121,10 +121,9 @@ TOKEN = {
 ''',
     "main.py": '''"""Application routes."""
 
-from lenapi_bootstrap import create_app
+from lenapi import LENAPI
 
-# LenAPI discovers this project's settings and namespace before loading models.
-app = create_app()
+app = LENAPI()
 
 
 @app.get("/")

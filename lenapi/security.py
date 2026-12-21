@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, create_model
 from .concurrency import call_sync_or_async
 from .request import Request
 from .response import HTTPException, Response
+from .ttl_store import BoundedTTLDict, MemoryStoreFull
 
 
 _B64URL = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -29,7 +30,17 @@ def _encode_segment(value: bytes) -> str:
 def _decode_segment(value: str) -> bytes:
     if not value or not _B64URL.fullmatch(value):
         raise ValueError("Malformed token segment")
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    decoded = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if _encode_segment(decoded) != value:
+        raise ValueError("Non-canonical token segment")
+    return decoded
+
+
+def generate_otp(length: int = 6) -> str:
+    """Generate a cryptographically random numeric OTP of 4 to 8 digits."""
+    if isinstance(length, bool) or not isinstance(length, int) or not 4 <= length <= 8:
+        raise ValueError("OTP length must be an integer from 4 to 8")
+    return str(secrets.randbelow(10 ** length)).zfill(length)
 
 
 def hash_password(password: str) -> str:
@@ -284,6 +295,8 @@ class JWTAuth:
 
     def _create_token(self, subject: str, payload: dict[str, Any], lifetime: int, *, token_use: str) -> str:
         now = int(time.time())
+        if token_use == "access":
+            payload["jti"] = secrets.token_urlsafe(32)
         payload.update({"sub": subject, "iat": now, "exp": now + lifetime, "token_use": token_use})
         if self.issuer is not None:
             payload["iss"] = self.issuer
@@ -304,6 +317,11 @@ class JWTAuth:
         if payload.get("token_use") != "refresh":
             raise ValueError("A refresh token is required")
         await self._require_active_session(payload)
+        store = security_store if security_store is not None else self.security_store
+        if store is not None:
+            from .production_middleware import is_token_revoked
+            if await is_token_revoked(refresh_token, store):
+                raise ValueError("Refresh token has been revoked")
         await self._consume_refresh_token(payload, security_store=security_store)
         claims = {key: value for key, value in payload.items()
                   if key not in {"sub", "iat", "exp", "iss", "token_use", "jti"}}
@@ -852,7 +870,7 @@ class HMACAuth:
         self.tolerance_seconds = tolerance_seconds
         self.nonce_store = nonce_store
         self.header_name = header_name.strip().lower()
-        self._seen_nonces: dict[str, int] = {}
+        self._seen_nonces = BoundedTTLDict()
         self._nonce_lock = threading.Lock()
 
     async def __call__(self, request: Request) -> dict[str, str]:
@@ -874,21 +892,26 @@ class HMACAuth:
         expected = hmac_request_signature(self.secret, request.method, path, timestamp, body, nonce=nonce)
         if not _hmac.compare_digest(supplied, expected):
             raise HTTPException(401, "Invalid signed request", headers={"WWW-Authenticate": "HMAC"})
-        if self.nonce_store is not None:
-            used = await call_sync_or_async(
-                self.nonce_store.claim, f"hmac_nonce:{nonce}", self.tolerance_seconds
-            )
-            if used:
-                raise HTTPException(401, "Signed request has already been used", headers={"WWW-Authenticate": "HMAC"})
-        else:
-            with self._nonce_lock:
-                self._seen_nonces = {
-                    seen_nonce: seen_at for seen_nonce, seen_at in self._seen_nonces.items()
-                    if request_time - seen_at <= self.tolerance_seconds
-                }
-                if nonce in self._seen_nonces:
-                    raise HTTPException(401, "Signed request has already been used", headers={"WWW-Authenticate": "HMAC"})
-                self._seen_nonces[nonce] = request_time
+        # A timestamp may be ahead of the server clock. Retain the nonce
+        # through the entire acceptance window, including its final second.
+        remaining = request_time + self.tolerance_seconds - time.time()
+        if remaining < 0:
+            raise HTTPException(401, "Signed request has expired", headers={"WWW-Authenticate": "HMAC"})
+        nonce_ttl = max(1, math.ceil(remaining) + 1)
+        try:
+            if self.nonce_store is not None:
+                used = await call_sync_or_async(
+                    self.nonce_store.claim, f"hmac_nonce:{nonce}", nonce_ttl
+                )
+            else:
+                with self._nonce_lock:
+                    used = self._seen_nonces.get(nonce) is not None
+                    if not used:
+                        self._seen_nonces[nonce] = (time.monotonic() + nonce_ttl, True)
+        except MemoryStoreFull as exc:
+            raise HTTPException(503, "Nonce storage is at capacity") from exc
+        if used:
+            raise HTTPException(401, "Signed request has already been used", headers={"WWW-Authenticate": "HMAC"})
         return {"auth_method": "hmac"}
 
 

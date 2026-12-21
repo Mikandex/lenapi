@@ -2,6 +2,7 @@
 
 import inspect
 from html import escape
+from http import HTTPStatus
 from typing import Any
 
 from pydantic import BaseModel, TypeAdapter
@@ -196,6 +197,17 @@ def build_openapi(app, *, title: str, version: str) -> dict[str, Any]:
                 operation["responses"]["200"]["content"] = {
                     "application/json": {"schema": _type_schema(route.response_model, components)}
                 }
+            for status, schema in route.responses.items():
+                try:
+                    description = HTTPStatus(status).phrase
+                except ValueError:
+                    description = "Response"
+                entry = {"description": description}
+                if status not in (204, 304):
+                    entry["content"] = {
+                        "application/json": {"schema": _type_schema(schema, components)}
+                    }
+                operation["responses"][str(status)] = entry
             paths.setdefault(route.path, {})[method.lower()] = operation
 
     return {
