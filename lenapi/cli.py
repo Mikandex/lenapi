@@ -502,6 +502,55 @@ def _deployment_config_findings(settings, *, deploy: bool = False):
     return findings
 
 
+def _configure_email_settings(command, parser):
+    project_dir = Path.cwd()
+    settings_path = project_dir / "settings.py"
+    if not (project_dir / "lenora.py").is_file() or not settings_path.is_file():
+        parser.error(f"run `python lenora.py {command}` from a LenAPI project directory")
+    try:
+        contents = settings_path.read_text(encoding="utf-8")
+        tree = ast.parse(contents, filename=str(settings_path))
+    except (OSError, SyntaxError) as exc:
+        parser.error(f"could not read settings.py: {exc}")
+    existing = set()
+    for statement in tree.body:
+        targets = statement.targets if isinstance(statement, ast.Assign) else (
+            [statement.target] if isinstance(statement, ast.AnnAssign) else []
+        )
+        existing.update(target.id for target in targets if isinstance(target, ast.Name))
+    defaults = {
+        "email_smtp": {
+            "EMAIL_HOST": '"smtp.example.com"', "EMAIL_PORT": "587",
+            "EMAIL_USERNAME": '"support@example.com"',
+            "EMAIL_PASSWORD": 'os.getenv("EMAIL_PASSWORD")',
+            "EMAIL_FROM": '"support@example.com"', "EMAIL_USE_TLS": "True",
+            "EMAIL_USE_SSL": "False", "EMAIL_TIMEOUT": "30",
+        },
+        "email_imap": {
+            "EMAIL_IMAP_HOST": '"imap.example.com"', "EMAIL_IMAP_PORT": "993",
+            "EMAIL_IMAP_USERNAME": '"support@example.com"',
+            "EMAIL_IMAP_PASSWORD": 'os.getenv("EMAIL_IMAP_PASSWORD")',
+            "EMAIL_IMAP_USE_SSL": "True",
+        },
+        "email_pop": {
+            "EMAIL_POP_HOST": '"pop.example.com"', "EMAIL_POP_PORT": "995",
+            "EMAIL_POP_USERNAME": '"support@example.com"',
+            "EMAIL_POP_PASSWORD": 'os.getenv("EMAIL_POP_PASSWORD")',
+            "EMAIL_POP_USE_SSL": "True",
+        },
+    }[command]
+    missing = [f"{name} = {value}" for name, value in defaults.items() if name not in existing]
+    if not missing:
+        print("Email settings already exist; settings.py was not changed.")
+        return
+    try:
+        with settings_path.open("a", encoding="utf-8") as settings_file:
+            settings_file.write(f"\n\n# Optional {command} settings\nimport os\n" + "\n".join(missing) + "\n")
+    except OSError as exc:
+        parser.error(f"could not update settings.py: {exc}")
+    print("Added missing email settings to settings.py.")
+
+
 def _main() -> None:
     parser = argparse.ArgumentParser(
         prog=Path(sys.argv[0]).name,
@@ -537,6 +586,12 @@ def _main() -> None:
         "repair-settings",
         help="recreate the project settings.py only when it is missing",
     )
+    for command, help_text in (
+        ("email_smtp", "configure outgoing SMTP email"),
+        ("email_imap", "configure incoming IMAP email"),
+        ("email_pop", "configure incoming POP email"),
+    ):
+        commands.add_parser(command, help=help_text)
     check_command = commands.add_parser(
         "check", help="check project settings; use --deploy for production safeguards"
     )
@@ -677,6 +732,10 @@ def _main() -> None:
             parser.error(f"could not create project: {exc}")
         print(f"Created lenApi project in {project_dir}")
         print(f"Next: cd {args.name} && lenora.py migration && lenora.py run")
+        return
+
+    if args.command in {"email_smtp", "email_imap", "email_pop"}:
+        _configure_email_settings(args.command, parser)
         return
 
     if args.command == "repair-settings":

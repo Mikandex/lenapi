@@ -232,6 +232,27 @@ class Router:
         from .otp import current_otp
         return current_otp()
 
+    @property
+    def email(self):
+        # Router services use the hosting application for the active request.
+        from .otp import _current_app
+        app = _current_app.get()
+        if app is None:
+            raise RuntimeError("Router email requires an active LenAPI request")
+        return app.email
+
+    def send_email_sync(self, **kwargs):
+        return self.email.send_email_sync(**kwargs)
+
+    async def send_email(self, **kwargs):
+        return await self.email.send_email(**kwargs)
+
+    def receive_email_sync(self, **kwargs):
+        return self.email.receive_email_sync(**kwargs)
+
+    async def receive_email(self, **kwargs):
+        return await self.email.receive_email(**kwargs)
+
     async def generate_otp(self, *, token=6, minutes=10, identifier, attempt=None):
         return await self.otp.generate_otp(token=token, minutes=minutes, identifier=identifier, attempt=attempt)
 
@@ -346,6 +367,13 @@ class Router:
 
 class Application(Router):
     """An ASGI app with Pydantic validation and optional SQLAlchemy Session injection."""
+
+    @property
+    def email(self):
+        if not hasattr(self, "_email_service"):
+            from .email_service import EmailService
+            self._email_service = EmailService(getattr(self, "_email_settings", None))
+        return self._email_service
 
     def __init__(self, *, session_factory: Callable[[], Any] | None = None, database: Any = None,
                  async_database: AsyncDatabase | None = None,
@@ -1643,6 +1671,7 @@ class LENAPI(Application):
             project_namespace=getattr(project_settings, "PROJECT_NAMESPACE", None),
         )
         self.project_name = getattr(project_settings, "PROJECT_NAME", None)
+        self._email_settings = project_settings
         self.project_namespace = getattr(project_settings, "PROJECT_NAMESPACE", None)
         self.project_dir = (
             Path(getattr(project_settings, "BASE_DIR", Path.cwd())).resolve()

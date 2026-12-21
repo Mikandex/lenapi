@@ -9,7 +9,7 @@ if sys.version_info < (3, 11):
         "on 2026-10-01 and is no longer supported."
     )
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 
 def __getattr__(name: str):
@@ -17,6 +17,12 @@ def __getattr__(name: str):
     if name in {"graphql", "soap"}:
         return import_module(f".{name}", __name__)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def configure_email(app, queue=None, **queue_options):
+    """Configure the optional email delivery queue."""
+    from .email_service import configure_email as configure
+    return configure(app, queue=queue, **queue_options)
 
 from .application import Application, LENAPI, Router
 from .background import BackgroundQueue, BackgroundTasks
@@ -140,5 +146,5 @@ __all__ = [
     "AIUsageMiddleware", "DeviceDetectionMiddleware", "GeolocationMiddleware",
     "LocaleMiddleware", "TimezoneMiddleware", "PrometheusMiddleware", "BrotliMiddleware",
     "SubscriptionMiddleware", "SubscriptionService", "TrustedDeviceMiddleware", "AllowDeviceMiddleware",
-    "generate_otp", "OTPService", "graphql", "soap",
+    "generate_otp", "OTPService", "configure_email", "graphql", "soap",
 ]

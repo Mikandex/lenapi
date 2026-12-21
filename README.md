@@ -23,7 +23,9 @@ See the [LenAPI documentation](https://lenapi.site/) for setup guides and runnab
 
 ## Python versions
 
-LenAPI is tested and supported on Python 3.11 through 3.14. Python 3.10 reached
+LenAPI supports Python 3.11 through 3.14. Python 3.15 is included in the CI
+compatibility matrix; its support depends on the Python 3.15 jobs passing.
+Python 3.10 reached
 end of life on October 1, 2026 and is unsupported; installing LenAPI requires
 Python 3.11 or newer, and importing the framework on Python 3.10 reports this
 requirement explicitly.
