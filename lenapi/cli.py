@@ -523,8 +523,19 @@ def _configure_email_settings(command, parser):
             "EMAIL_HOST": '"smtp.example.com"', "EMAIL_PORT": "587",
             "EMAIL_USERNAME": '"support@example.com"',
             "EMAIL_PASSWORD": 'os.getenv("EMAIL_PASSWORD")',
-            "EMAIL_FROM": '"support@example.com"', "EMAIL_USE_TLS": "True",
+            "EMAIL_USE_TLS": "True",
             "EMAIL_USE_SSL": "False", "EMAIL_TIMEOUT": "30",
+            "SAME_DOMAIN": "True", "ALLOW_EMAIL_DOMAINS": "[]",
+            "DISALLOWED_EMAIL_DOMAINS": "[]", "EMAIL_VERIFY_TLS": "True",
+            "EMAIL_MAX_MESSAGE_SIZE": "35 * 1024 * 1024",
+            "EMAIL_MAX_BODY_SIZE": "1024 * 1024", "EMAIL_MAX_RECIPIENTS": "50",
+            "EMAIL_MAX_CONCURRENT_SENDS": "5", "EMAIL_MAX_ATTACHMENT_SIZE": "10 * 1024 * 1024",
+            "EMAIL_MAX_TOTAL_ATTACHMENT_SIZE": "25 * 1024 * 1024", "EMAIL_MAX_ATTACHMENTS": "10",
+            "EMAIL_RETAIN_SENT": "False", "EMAIL_RETAIN_TIME": "3600",
+            "EMAIL_FAILED_RETENTION_SECONDS": "3600", "EMAIL_MAX_RETRIES": "1",
+            "EMAIL_RETRY_DELAY_SECONDS": "60", "EMAIL_RATE_LIMIT": '"100/minute"',
+            "EMAIL_ATTACHMENT_ROOTS": "[]", "EMAIL_QUEUE_KEY": 'os.getenv("EMAIL_QUEUE_KEY")',
+            "EMAIL_QUEUE_ALLOW_PLAINTEXT": "False",
         },
         "email_imap": {
             "EMAIL_IMAP_HOST": '"imap.example.com"', "EMAIL_IMAP_PORT": "993",
@@ -540,12 +551,19 @@ def _configure_email_settings(command, parser):
         },
     }[command]
     missing = [f"{name} = {value}" for name, value in defaults.items() if name not in existing]
+    if (command == "email_smtp" and "EMAIL_FROM" not in existing
+            and not re.search(r"(?m)^\s*#\s*EMAIL_FROM\s*=", contents)):
+        missing.append('# EMAIL_FROM = "support@example.com"  # Defaults to EMAIL_USERNAME')
     if not missing:
         print("Email settings already exist; settings.py was not changed.")
         return
     try:
         with settings_path.open("a", encoding="utf-8") as settings_file:
-            settings_file.write(f"\n\n# Optional {command} settings\nimport os\n" + "\n".join(missing) + "\n")
+            has_os = any(isinstance(node, ast.Import) and any(
+                alias.name == "os" and alias.asname in (None, "os") for alias in node.names
+            ) for node in tree.body)
+            imports = "" if has_os else "import os\n"
+            settings_file.write(f"\n\n# Optional {command} settings\n" + imports + "\n".join(missing) + "\n")
     except OSError as exc:
         parser.error(f"could not update settings.py: {exc}")
     print("Added missing email settings to settings.py.")

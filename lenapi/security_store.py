@@ -242,6 +242,7 @@ class RedisSecurityStore:
                 "environment that runs LenAPI with: `python -m pip install 'lenapi[redis]'`. "
                 "Keep the quotes around the extra in zsh."
             ) from exc
+        self._url = url
         self.client = Redis.from_url(url, decode_responses=True)
 
     @staticmethod

@@ -253,6 +253,21 @@ class Router:
     async def receive_email(self, **kwargs):
         return await self.email.receive_email(**kwargs)
 
+    async def email_status(self, **kwargs):
+        return await self.email.email_status(**kwargs)
+
+    async def cancel_email(self, **kwargs):
+        return await self.email.cancel_email(**kwargs)
+
+    async def unqueue_email(self, **kwargs):
+        return await self.email.unqueue_email(**kwargs)
+
+    async def unschedule_email(self, **kwargs):
+        return await self.email.unschedule_email(**kwargs)
+
+    async def resend_email(self, **kwargs):
+        return await self.email.resend_email(**kwargs)
+
     async def generate_otp(self, *, token=6, minutes=10, identifier, attempt=None):
         return await self.otp.generate_otp(token=token, minutes=minutes, identifier=identifier, attempt=attempt)
 
@@ -372,7 +387,9 @@ class Application(Router):
     def email(self):
         if not hasattr(self, "_email_service"):
             from .email_service import EmailService
-            self._email_service = EmailService(getattr(self, "_email_settings", None))
+            self._email_service = EmailService(
+                getattr(self, "_email_settings", None), security_store=self.security_store
+            )
         return self._email_service
 
     def __init__(self, *, session_factory: Callable[[], Any] | None = None, database: Any = None,

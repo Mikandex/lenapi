@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lenapi"
-version = "1.0.1"
+version = "1.0.2"
 description = "A modern ASGI framework with Pydantic validation, sync and async database access, WebSockets, authentication, and integrated API documentation."
 authors = [
     {name = "Ifeanyi M. Onovo", email = "ifeanyi@maekandex.com.ng"},
@@ -39,6 +39,7 @@ dependencies = [
 mysql = ["pymysql>=1.1"]
 postgres = ["psycopg[binary]>=3.1"]
 redis = ["redis>=5,<7"]
+email-security = ["cryptography>=42"]
 brotli = ["Brotli>=1.1,<2"]
 faker = ["Faker>=30,<41"]
 ai = ["httpx>=0.27,<1"]

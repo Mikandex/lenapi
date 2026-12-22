@@ -3232,6 +3232,20 @@ Cache middleware stores only explicitly public GET responses without credentials
 
 Threat, risk, behavior and prompt screening use limited heuristics. Start in monitor mode and review false positives. Prompt screening does not replace application authorization or safe AI tool permissions. Session middleware resolves the supplied session authenticator; create and revoke sessions with the existing session authentication API.
 
+## Email delivery security and scheduling
+
+Run `python lenora.py email_smtp` to add missing settings. IMAP and POP are configured with `email_imap` and `email_pop`.
+
+`EMAIL_FROM` is optional. Per-message `email_from` overrides it. `SAME_DOMAIN=True` requires the sender domain to match `EMAIL_USERNAME`. Use `ALLOW_EMAIL_DOMAINS` and `DISALLOWED_EMAIL_DOMAINS` for domain policy. Configure `EMAIL_ATTACHMENT_ROOTS` to permit local attachments. TLS verification is required.
+
+Configure the `EMAIL_MAX_MESSAGE_SIZE`, `EMAIL_MAX_BODY_SIZE`, `EMAIL_MAX_RECIPIENTS`, `EMAIL_MAX_CONCURRENT_SENDS`, `EMAIL_MAX_ATTACHMENT_SIZE`, `EMAIL_MAX_TOTAL_ATTACHMENT_SIZE`, `EMAIL_MAX_ATTACHMENTS` and `EMAIL_RATE_LIMIT` settings to change limits. Concurrency is process-local.
+
+Persistent queued payloads require `EMAIL_QUEUE_KEY` by default. Install `lenapi[email-security]` and generate a Fernet key with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Set the same key in the API and worker environments. `EMAIL_QUEUE_ALLOW_PLAINTEXT=True` explicitly permits plaintext storage. Drain encrypted jobs before rotating the key.
+
+`send_email(...)` sends directly. Use `background=True` to queue or `scheduled_at=300` to delay by 300 seconds. A timezone-aware datetime is also accepted. Export a configured queue with `configure_email(app)` and run `python lenora.py background-worker`. Use `email_status`, `cancel_email`, `unqueue_email`, `unschedule_email` and `resend_email` with `job_id=...` inside authorized handlers. Cancellation cannot stop an in-progress send. Resending requires a retained payload.
+
+`EMAIL_RETAIN_SENT=False` removes successful payloads immediately. Set it to True with `EMAIL_RETAIN_TIME=3600` to retain them temporarily. Failed payloads use `EMAIL_FAILED_RETENTION_SECONDS=3600`. Temporary failures use `EMAIL_MAX_RETRIES=1` and `EMAIL_RETRY_DELAY_SECONDS=60`. SMTP delivery can be duplicated if a worker crashes after sending.
+
 ## License
 
 LenAPI is distributed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full license text.

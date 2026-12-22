@@ -147,6 +147,8 @@ class BackgroundQueue:
         self._group = f"lenapi-workers:{queue_name}"
         self._consumer = uuid.uuid4().hex
         self._redis = None
+        self._email_service = None
+        self._next_email_cleanup = 0
         if backend == "redis":
             try:
                 from redis.asyncio import Redis
@@ -333,17 +335,19 @@ class BackgroundQueue:
                 if not added:
                     return None
                 return job_id
-            event_id = await self._redis.xadd(self._stream, {
-                "job_id": job_id,
-                "task_name": task_name,
-                "payload": encoded,
-                "attempts": "0",
-                "available_at": str(available_at),
-            })
-            await self._redis.hset(self._redis_state_key(job_id), mapping={
-                "status": "queued", "attempts": "0", "task_name": task_name,
-                "stream_id": event_id, "last_error": "",
-            })
+            script = """
+            local id = redis.call('XADD', KEYS[1], '*', 'job_id', ARGV[1],
+                'task_name', ARGV[2], 'payload', ARGV[3], 'attempts', '0',
+                'available_at', ARGV[4])
+            redis.call('HSET', KEYS[2], 'status', 'queued', 'attempts', '0',
+                'task_name', ARGV[2], 'stream_id', id, 'last_error', '',
+                'available_at', ARGV[4], 'created_at', ARGV[5], 'email_scheduled', ARGV[6])
+            return id
+            """
+            email_scheduled = self._email_scheduled(payload)
+            await self._redis.eval(script, 2, self._stream, self._redis_state_key(job_id),
+                                   job_id, task_name, encoded, str(available_at), str(now),
+                                   "1" if email_scheduled else "0")
             return job_id
 
         def insert_job():
@@ -361,65 +365,180 @@ class BackgroundQueue:
         await asyncio.to_thread(insert_job)
         return job_id
 
+    @staticmethod
+    def _email_scheduled(payload):
+        try:
+            return bool(payload["args"][0].get("_scheduled", False))
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return False
+
+    async def email_job_status(self, job_id):
+        state = await self._raw_status(job_id)
+        if not state or state.get("task_name") != "lenapi.email.send":
+            return None
+        status = state["status"]
+        scheduled = str(state.get("email_scheduled", "")) == "1" or self._email_scheduled(
+            self._status_payload(state) or {})
+        if status == "queued" and scheduled:
+            status = "scheduled"
+        status = {"running": "processing", "done": "sent"}.get(status, status)
+        return {"job_id": job_id, "status": status, "attempts": int(state.get("attempts", 0)),
+                "scheduled_at": float(state["available_at"]) if scheduled and state.get("available_at") else None}
+
+    @staticmethod
+    def _status_payload(state):
+        payload = state.get("payload")
+        return json.loads(payload) if isinstance(payload, str) else payload
+
+    async def retained_email_payload(self, job_id):
+        state = await self._raw_status(job_id)
+        if not state or state.get("task_name") != "lenapi.email.send" or state["status"] not in ("done", "failed"):
+            return None
+        if self._email_service is None:
+            return None
+        completed = float(state.get("completed_at") or 0)
+        retention = self._email_service.retention(state["status"] == "done")
+        if not retention or not completed or time.time() >= completed + retention:
+            return None
+        payload = self._status_payload(state)
+        return payload if payload and payload.get("args") else None
+
+    async def cancel_email_job(self, job_id, *, scheduled=None):
+        if not isinstance(job_id, str) or not job_id or len(job_id) > 36:
+            return None
+        if self.backend == "redis":
+            script = """
+            if redis.call('HGET', KEYS[1], 'task_name') ~= 'lenapi.email.send' then return 0 end
+            local status = redis.call('HGET', KEYS[1], 'status')
+            if status == 'cancelled' then return 1 end
+            if status ~= 'queued' then return 2 end
+            if ARGV[1] ~= 'any' and (redis.call('HGET', KEYS[1], 'email_scheduled') or '0') ~= ARGV[1] then return 2 end
+            local id = redis.call('HGET', KEYS[1], 'stream_id')
+            redis.call('HSET', KEYS[1], 'status', 'cancelled', 'completed_at', ARGV[2])
+            redis.call('HDEL', KEYS[1], 'payload', 'last_error')
+            if id then redis.call('XDEL', KEYS[2], id) end
+            redis.call('EXPIRE', KEYS[1], 3600)
+            return 1
+            """
+            value = "any" if scheduled is None else ("1" if scheduled else "0")
+            result = await self._redis.eval(script, 2, self._redis_state_key(job_id), self._stream,
+                                            value, str(time.time()))
+            return {0: None, 1: "cancelled", 2: "conflict"}[result]
+        if self.backend == "memory":
+            with _MEMORY_QUEUE_LOCK:
+                job = self._memory_jobs.get(job_id)
+                if not job or job["task_name"] != "lenapi.email.send":
+                    return None
+                if job["status"] == "cancelled":
+                    return "cancelled"
+                if job["status"] != "queued" or (scheduled is not None and
+                        self._email_scheduled(job["payload"]) != scheduled):
+                    return "conflict"
+                job.update(status="cancelled", payload={"args": [], "kwargs": {}},
+                           completed_at=time.time(), last_error=None)
+                return "cancelled"
+
+        def cancel():
+            table = BACKGROUND_JOBS_TABLE
+            with self.engine.begin() as connection:
+                row = connection.execute(select(table).where(table.c.job_id == job_id,
+                    table.c.task_name == "lenapi.email.send")).mappings().first()
+                if row is None:
+                    return None
+                if row["status"] == "cancelled":
+                    return "cancelled"
+                if row["status"] != "queued" or (scheduled is not None and
+                        self._email_scheduled(row["payload"]) != scheduled):
+                    return "conflict"
+                changed = connection.execute(update(table).where(table.c.job_id == job_id,
+                    table.c.status == "queued").values(status="cancelled",
+                    payload={"args": [], "kwargs": {}}, completed_at=time.time(), last_error=None))
+                return "cancelled" if changed.rowcount else "conflict"
+        return await asyncio.to_thread(cancel)
+
+    async def _cleanup_email(self):
+        if self._email_service is None or time.time() < self._next_email_cleanup:
+            return
+        now = time.time()
+        self._next_email_cleanup = now + 30
+        from sqlalchemy import delete
+        for status, success in (("done", True), ("failed", False), ("cancelled", True)):
+            retention = self._email_service.retention(success) if status == "done" else (
+                self._email_service.retention(False) if status == "failed" else 3600)
+            # Keep only non-sensitive status metadata for a short period.
+            cutoff = now - max(3600, retention)
+            if self.backend == "memory":
+                with _MEMORY_QUEUE_LOCK:
+                    expired = [key for key, job in self._memory_jobs.items()
+                        if job["task_name"] == "lenapi.email.send" and job["status"] == status
+                        and (job.get("completed_at") or now) <= cutoff]
+                    for key in expired:
+                        self._memory_jobs.pop(key, None)
+                    if status in ("done", "failed"):
+                        for job in self._memory_jobs.values():
+                            if (job["task_name"] == "lenapi.email.send" and job["status"] == status
+                                    and (job.get("completed_at") or now) + retention <= now):
+                                job["payload"] = {"args": [], "kwargs": {}}
+            elif self.backend == "database":
+                def clean(status=status, retention=retention, cutoff=cutoff):
+                    table = BACKGROUND_JOBS_TABLE
+                    with self.engine.begin() as connection:
+                        base = and_(table.c.task_name == "lenapi.email.send", table.c.status == status)
+                        connection.execute(update(table).where(base, table.c.completed_at <= now - retention)
+                            .values(payload={"args": [], "kwargs": {}}))
+                        connection.execute(delete(table).where(base, table.c.completed_at <= cutoff))
+                await asyncio.to_thread(clean)
+        # Redis applies expiry to retained payload state on completion.
+
+
     def _claim(self):
         now = time.time()
-        ready = and_(BACKGROUND_JOBS_TABLE.c.status == "queued",
-                     BACKGROUND_JOBS_TABLE.c.available_at <= now)
-        expired = and_(BACKGROUND_JOBS_TABLE.c.status == "running",
-                       BACKGROUND_JOBS_TABLE.c.locked_until <= now)
-        statement = (
-            select(BACKGROUND_JOBS_TABLE)
-            .where(or_(ready, expired))
-            .order_by(BACKGROUND_JOBS_TABLE.c.available_at, BACKGROUND_JOBS_TABLE.c.created_at)
-            .limit(1)
-            .with_for_update(skip_locked=True)
-        )
+        table = BACKGROUND_JOBS_TABLE
+        ready = and_(table.c.status == "queued", table.c.available_at <= now)
+        expired = and_(table.c.status == "running", table.c.locked_until <= now)
         with self.engine.begin() as connection:
-            row = connection.execute(statement).mappings().first()
+            row = connection.execute(select(table).where(or_(ready, expired))
+                .order_by(table.c.available_at, table.c.created_at).limit(1)
+                .with_for_update(skip_locked=True)).mappings().first()
             if row is None:
                 return None
             attempts = row["attempts"] + 1
-            connection.execute(
-                update(BACKGROUND_JOBS_TABLE)
-                .where(BACKGROUND_JOBS_TABLE.c.job_id == row["job_id"])
-                .values(status="running", attempts=attempts, locked_until=now + self.lease_seconds)
-            )
-            return {**row, "attempts": attempts}
+            changed = connection.execute(update(table).where(table.c.job_id == row["job_id"],
+                table.c.attempts == row["attempts"], or_(ready, expired)).values(
+                    status="running", attempts=attempts, locked_until=now + self.lease_seconds))
+            return {**row, "attempts": attempts} if changed.rowcount else None
 
     def _claim_memory(self):
         now = time.time()
         with _MEMORY_QUEUE_LOCK:
-            eligible = [
-                job for job in self._memory_jobs.values()
+            eligible = [job for job in self._memory_jobs.values()
                 if (job["status"] == "queued" and job["available_at"] <= now)
-                or (job["status"] == "running" and (job["locked_until"] or 0) <= now)
-            ]
+                or (job["status"] == "running" and (job["locked_until"] or 0) <= now)]
             if not eligible:
                 return None
             job = min(eligible, key=lambda item: (item["available_at"], item["created_at"]))
-            job["status"] = "running"
-            job["attempts"] += 1
-            job["locked_until"] = now + self.lease_seconds
-            job["last_error"] = None
+            job.update(status="running", attempts=job["attempts"] + 1,
+                       locked_until=now + self.lease_seconds, last_error=None)
             return dict(job)
 
-    def _finish_memory(self, job_id: str, attempts: int, *, error: str | None = None) -> None:
+    def _terminal_payload(self, task_name, payload, success):
+        if task_name == "lenapi.email.send" and self._email_service is not None:
+            return self._email_service.completion_payload(payload, success)
+        return payload
+
+    def _finish_memory(self, job, *, error=None, retries=None, delay=None):
         now = time.time()
         with _MEMORY_QUEUE_LOCK:
-            job = self._memory_jobs.get(job_id)
-            if job is None:
+            current = self._memory_jobs.get(job["job_id"])
+            if not current or current["status"] != "running" or current["attempts"] != job["attempts"]:
                 return
-            job["locked_until"] = None
-            if error is None:
-                job.update(status="done", last_error=None, completed_at=now)
-            elif attempts >= self.max_attempts:
-                job.update(status="failed", last_error=error[:4000], completed_at=now)
+            current["locked_until"] = None
+            if error is not None and job["attempts"] <= retries:
+                current.update(status="queued", available_at=now + delay * job["attempts"], last_error=error[:4000])
             else:
-                job.update(
-                    status="queued",
-                    available_at=now + self.retry_delay * attempts,
-                    last_error=error[:4000],
-                )
+                current.update(status="done" if error is None else "failed", completed_at=now,
+                    last_error=None if error is None else error[:4000],
+                    payload=self._terminal_payload(job["task_name"], job["payload"], error is None))
 
     def _redis_state_key(self, job_id: str) -> str:
         return f"lenapi:job-status:{self.queue_name}:{job_id}"
@@ -433,96 +552,101 @@ class BackgroundQueue:
 
     async def _claim_redis(self):
         await self._ensure_redis_group()
-        messages = []
-        try:
-            claimed = await self._redis.xautoclaim(
-                self._stream, self._group, self._consumer,
-                min_idle_time=max(1, int(self.lease_seconds * 1000)),
-                start_id="0-0", count=1,
-            )
-            if len(claimed) > 1:
-                messages = claimed[1]
-        except (AttributeError, NotImplementedError):
-            # Older Redis clients/servers can still consume new jobs; pending
-            # job recovery requires Redis Streams XAUTOCLAIM support.
-            pass
+        claimed = await self._redis.xautoclaim(self._stream, self._group, self._consumer,
+            min_idle_time=max(1, int(self.lease_seconds * 1000)), start_id="0-0", count=1)
+        messages = claimed[1] if len(claimed) > 1 else []
         if not messages:
-            response = await self._redis.xreadgroup(
-                self._group, self._consumer, {self._stream: ">"}, count=1
-            )
-            if response:
-                messages = response[0][1]
+            response = await self._redis.xreadgroup(self._group, self._consumer,
+                                                    {self._stream: ">"}, count=1)
+            messages = response[0][1] if response else []
         if not messages:
             return None
         stream_id, fields = messages[0]
-        if float(fields.get("available_at", "0")) > time.time():
-            await self._redis.xack(self._stream, self._group, stream_id)
-            await self._redis.xdel(self._stream, stream_id)
-            await self._redis.xadd(self._stream, fields)
-            return None
-        job = {
-            "stream_id": stream_id,
-            "job_id": fields["job_id"],
-            "task_name": fields["task_name"],
-            "payload": json.loads(fields["payload"]),
-            "attempts": int(fields.get("attempts", "0")) + 1,
-        }
-        await self._redis.hset(self._redis_state_key(job["job_id"]), mapping={
-            "status": "running", "attempts": str(job["attempts"]),
-            "last_error": "", "stream_id": stream_id,
-        })
-        return job
-
-    async def _finish_redis(self, job: dict, *, error: str | None = None):
-        stream_id = job["stream_id"]
-        job_id = job["job_id"]
-        state_key = self._redis_state_key(job_id)
-        if error is None:
-            await self._redis.xack(self._stream, self._group, stream_id)
-            await self._redis.xdel(self._stream, stream_id)
-            await self._redis.hset(state_key, mapping={
-                "status": "done", "attempts": str(job["attempts"]), "last_error": "",
-            })
-            return
-        if job["attempts"] >= self.max_attempts:
-            await self._redis.xack(self._stream, self._group, stream_id)
-            await self._redis.xdel(self._stream, stream_id)
-            await self._redis.hset(state_key, mapping={
-                "status": "failed", "attempts": str(job["attempts"]), "last_error": error[:4000],
-            })
-            return
-        await self._redis.xadd(self._stream, {
-            "job_id": job_id,
-            "task_name": job["task_name"],
-            "payload": json.dumps(job["payload"], separators=(",", ":")),
-            "attempts": str(job["attempts"]),
-            "available_at": str(time.time() + self.retry_delay * job["attempts"]),
-        })
-        await self._redis.xack(self._stream, self._group, stream_id)
-        await self._redis.xdel(self._stream, stream_id)
-        await self._redis.hset(state_key, mapping={
-            "status": "queued", "attempts": str(job["attempts"]), "last_error": error[:4000],
-        })
-
-    def _finish(self, job_id: str, attempts: int, *, error: str | None = None) -> None:
+        key = self._redis_state_key(fields["job_id"])
+        # Claim, cancellation and retry publication all compare the current
+        # stream ID. A stale worker cannot change a newer claim's state.
+        script = """
+        local status = redis.call('HGET', KEYS[2], 'status')
+        local id = redis.call('HGET', KEYS[2], 'stream_id')
+        if not status or id ~= ARGV[1] or (status ~= 'queued' and status ~= 'running') then
+            redis.call('XACK', KEYS[1], ARGV[2], ARGV[1])
+            redis.call('XDEL', KEYS[1], ARGV[1])
+            return -1
+        end
+        if tonumber(ARGV[3]) < tonumber(ARGV[4]) then
+            local nextid = redis.call('XADD', KEYS[1], '*', 'job_id', ARGV[5],
+                'task_name', ARGV[6], 'payload', ARGV[7], 'attempts', ARGV[8],
+                'available_at', ARGV[4])
+            redis.call('XACK', KEYS[1], ARGV[2], ARGV[1])
+            redis.call('XDEL', KEYS[1], ARGV[1])
+            redis.call('HSET', KEYS[2], 'stream_id', nextid, 'status', 'queued')
+            return 0
+        end
+        local attempt = redis.call('HINCRBY', KEYS[2], 'attempts', 1)
+        redis.call('HSET', KEYS[2], 'status', 'running', 'owner', ARGV[9], 'last_error', '')
+        return attempt
+        """
         now = time.time()
-        if error is None:
-            values = {"status": "done", "locked_until": None, "last_error": None, "completed_at": now}
-        elif attempts >= self.max_attempts:
-            values = {"status": "failed", "locked_until": None, "last_error": error[:4000]}
+        attempt = await self._redis.eval(script, 2, self._stream, key, stream_id, self._group,
+            str(now), fields.get("available_at", "0"), fields["job_id"], fields["task_name"],
+            fields["payload"], fields.get("attempts", "0"), self._consumer)
+        if attempt <= 0:
+            return None
+        return {"stream_id": stream_id, "job_id": fields["job_id"], "task_name": fields["task_name"],
+                "payload": json.loads(fields["payload"]), "attempts": int(attempt)}
+
+    async def _finish_redis(self, job, *, error=None, retries=0, delay=0):
+        now = time.time()
+        retry = error is not None and job["attempts"] <= retries
+        status = "queued" if retry else ("done" if error is None else "failed")
+        payload = self._terminal_payload(job["task_name"], job["payload"], error is None) if not retry else job["payload"]
+        retention = (self._email_service.retention(error is None)
+                     if self._email_service and job["task_name"] == "lenapi.email.send" and not retry else 0)
+        script = """
+        if redis.call('HGET', KEYS[2], 'status') ~= 'running'
+            or redis.call('HGET', KEYS[2], 'owner') ~= ARGV[1]
+            or redis.call('HGET', KEYS[2], 'attempts') ~= ARGV[2]
+            or redis.call('HGET', KEYS[2], 'stream_id') ~= ARGV[3] then return 0 end
+        if ARGV[4] == 'queued' then
+            local id = redis.call('XADD', KEYS[1], '*', 'job_id', ARGV[5],
+                'task_name', ARGV[6], 'payload', ARGV[7], 'attempts', ARGV[2],
+                'available_at', ARGV[8])
+            redis.call('HSET', KEYS[2], 'stream_id', id, 'status', 'queued',
+                'available_at', ARGV[8], 'last_error', ARGV[9])
+        else
+            redis.call('HSET', KEYS[2], 'status', ARGV[4], 'completed_at', ARGV[10],
+                'last_error', ARGV[9])
+            if ARGV[11] ~= '' then redis.call('HSET', KEYS[2], 'payload', ARGV[11]) end
+            redis.call('EXPIRE', KEYS[2], tonumber(ARGV[12]))
+        end
+        redis.call('HDEL', KEYS[2], 'owner')
+        redis.call('XACK', KEYS[1], ARGV[13], ARGV[3])
+        redis.call('XDEL', KEYS[1], ARGV[3])
+        return 1
+        """
+        retained = json.dumps(payload) if not retry and retention and payload.get("args") else ""
+        await self._redis.eval(script, 2, self._stream, self._redis_state_key(job["job_id"]),
+            self._consumer, str(job["attempts"]), job["stream_id"], status, job["job_id"],
+            job["task_name"], json.dumps(payload, separators=(",", ":")), str(now + delay * job["attempts"]),
+            (error or "")[:4000], str(now), retained, str(max(1, retention) if retained else 3600), self._group)
+
+    def _finish(self, job, *, error=None, retries=0, delay=0):
+        now = time.time()
+        if error is not None and job["attempts"] <= retries:
+            values = {"status": "queued", "locked_until": None,
+                "available_at": now + delay * job["attempts"], "last_error": error[:4000]}
         else:
-            values = {
-                "status": "queued", "locked_until": None,
-                "available_at": now + self.retry_delay * attempts,
-                "last_error": error[:4000],
-            }
+            values = {"status": "done" if error is None else "failed", "locked_until": None,
+                "completed_at": now, "last_error": None if error is None else error[:4000],
+                "payload": self._terminal_payload(job["task_name"], job["payload"], error is None)}
+        table = BACKGROUND_JOBS_TABLE
         with self.engine.begin() as connection:
-            connection.execute(update(BACKGROUND_JOBS_TABLE)
-                               .where(BACKGROUND_JOBS_TABLE.c.job_id == job_id)
-                               .values(**values))
+            connection.execute(update(table).where(table.c.job_id == job["job_id"],
+                table.c.status == "running", table.c.attempts == job["attempts"]).values(**values))
 
     async def run_once(self) -> bool:
         """Claim and execute one available job; return False when the queue is empty."""
+        await self._cleanup_email()
         if self.backend == "redis":
             job = await self._claim_redis()
         elif self.backend == "memory":
@@ -531,6 +655,8 @@ class BackgroundQueue:
             job = await asyncio.to_thread(self._claim)
         if job is None:
             return False
+        error = None
+        retries, delay = self.max_attempts - 1, self.retry_delay
         try:
             function = self._tasks[job["task_name"]]
             payload = job["payload"]
@@ -541,20 +667,19 @@ class BackgroundQueue:
                 if inspect.isawaitable(result):
                     await result
         except Exception as exc:
-            logger.exception("Background job %s (%s) failed", job["job_id"], job["task_name"])
-            if self.backend == "redis":
-                await self._finish_redis(job, error=repr(exc))
-            elif self.backend == "memory":
-                self._finish_memory(job["job_id"], job["attempts"], error=repr(exc))
+            if job["task_name"] == "lenapi.email.send" and self._email_service:
+                retries, delay = self._email_service.retry_policy(exc)
+                error = f"Email delivery failed ({type(exc).__name__})"
+                logger.warning("Email job %s failed (%s)", job["job_id"], type(exc).__name__)
             else:
-                await asyncio.to_thread(self._finish, job["job_id"], job["attempts"], error=repr(exc))
+                logger.exception("Background job %s (%s) failed", job["job_id"], job["task_name"])
+                error = repr(exc)
+        if self.backend == "redis":
+            await self._finish_redis(job, error=error, retries=retries, delay=delay)
+        elif self.backend == "memory":
+            self._finish_memory(job, error=error, retries=retries, delay=delay)
         else:
-            if self.backend == "redis":
-                await self._finish_redis(job)
-            elif self.backend == "memory":
-                self._finish_memory(job["job_id"], job["attempts"])
-            else:
-                await asyncio.to_thread(self._finish, job["job_id"], job["attempts"])
+            await asyncio.to_thread(self._finish, job, error=error, retries=retries, delay=delay)
         return True
 
     async def run_worker(self, *, poll_interval: float = 1, stop_event: asyncio.Event | None = None) -> None:
@@ -574,7 +699,14 @@ class BackgroundQueue:
                     pass
 
     async def status(self, job_id: str) -> dict | None:
-        """Return the current state for a job."""
+        """Return job state without exposing email payloads."""
+        state = await self._raw_status(job_id)
+        if state and state.get("task_name") == "lenapi.email.send":
+            state = dict(state)
+            state.pop("payload", None)
+        return state
+
+    async def _raw_status(self, job_id: str) -> dict | None:
         if self.backend == "redis":
             state = await self._redis.hgetall(self._redis_state_key(job_id))
             if not state:
