@@ -146,6 +146,7 @@ def jwt_auth(settings, user_model=None, *, identifier_field="username", password
         session_store=cache if cache is not None else security_store,
         allow_multiple_sessions=allow_multiple_sessions,
         login_field=identifier_field,
+        user_model=user_model,
         authenticate=(
             _user_authenticator(user_model, identifier_field, password_field)
             if user_model is not None else None

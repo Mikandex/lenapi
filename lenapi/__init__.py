@@ -9,7 +9,7 @@ if sys.version_info < (3, 11):
         "on 2026-10-01 and is no longer supported."
     )
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 
 def __getattr__(name: str):

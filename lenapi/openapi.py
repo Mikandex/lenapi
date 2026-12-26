@@ -124,6 +124,11 @@ def build_openapi(app, *, title: str, version: str) -> dict[str, Any]:
             required_files: list[str] = []
             type_hints = endpoint_type_hints(route.endpoint)
             for name, parameter in inspect.signature(route.endpoint).parameters.items():
+                if name == "auth" and parameter.default is inspect.Parameter.empty and route.auth is not None:
+                    from .security import JWTAuth
+                    route_auth = route.auth.dependency if isinstance(route.auth, Depends) else route.auth
+                    if isinstance(route_auth, JWTAuth) and name not in route.parameter_names:
+                        continue
                 annotation = type_hints.get(name, parameter.annotation)
                 file_shape = upload_file_shape(annotation)
                 if file_shape is not None:

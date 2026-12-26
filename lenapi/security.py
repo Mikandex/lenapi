@@ -128,6 +128,7 @@ class JWTAuth:
         issuer: str | None = None,
         authenticate=None,
         authenticate_async=None,
+        user_model=None,
         security_store=None,
         session_store=None,
         allow_multiple_sessions: bool = True,
@@ -152,6 +153,7 @@ class JWTAuth:
         self.issuer = issuer
         self.authenticate = authenticate
         self._authenticate_async = authenticate_async
+        self.user_model = user_model
         self.security_store = security_store
         self.session_store = session_store if session_store is not None else security_store
         self.allow_multiple_sessions = allow_multiple_sessions
@@ -159,6 +161,26 @@ class JWTAuth:
         self._refresh_namespace = hashlib.sha256(key).hexdigest()[:32]
         self._used_refresh_tokens: dict[str, float] = {}
         self._refresh_lock = threading.Lock()
+
+    async def resolve_user(self, identity: dict[str, Any]):
+        """Load the current user for an already verified JWT identity."""
+        if self.user_model is None:
+            raise RuntimeError("Injecting auth requires JWT authentication with a user_model")
+        subject = identity.get("sub")
+        if not isinstance(subject, str) or not subject:
+            raise HTTPException(401, "Invalid token subject")
+        columns = self.user_model.__mapper__.primary_key
+        if len(columns) != 1:
+            raise RuntimeError("JWT user models must have a single primary key")
+        column = columns[0]
+        try:
+            subject = column.type.python_type(subject)
+        except (ValueError, TypeError, NotImplementedError):
+            raise HTTPException(401, "Invalid token subject") from None
+        user = await self.user_model.aget(**{column.key: subject})
+        if user is None or not getattr(user, "is_active", True):
+            raise HTTPException(401, "User is unavailable")
+        return user
 
     async def authenticate_async(self, identifier: str, password: str):
         """Verify login credentials asynchronously.

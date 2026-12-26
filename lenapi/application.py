@@ -840,8 +840,23 @@ class Application(Router):
                     from .policies import enforce_route_policy
                     await enforce_route_policy(route.policies, request, identity, route.auth)
                 if response is None:
+                    # A protected JWT handler can request the current model as
+                    # `auth`. Routes without that parameter need no user lookup.
+                    injected = {}
+                    if route.auth is not None and isinstance(identity, dict):
+                        from .security import JWTAuth
+                        auth_dependency = route.auth.dependency if isinstance(route.auth, Depends) else route.auth
+                        parameter = inspect.signature(route.endpoint).parameters.get("auth")
+                        if (
+                            isinstance(auth_dependency, JWTAuth)
+                            and parameter is not None
+                            and parameter.default is inspect.Parameter.empty
+                            and "auth" not in raw_params
+                        ):
+                            injected["auth"] = await auth_dependency.resolve_user(identity)
                     kwargs = await self._build_arguments(
-                        route.endpoint, request, raw_params, session, dependency_cache, set(), async_session
+                        route.endpoint, request, raw_params, session, dependency_cache, set(), async_session,
+                        injected=injected,
                     )
                     result = await call_sync_or_async(route.endpoint, **kwargs)
                     if isinstance(result, Response):
@@ -1371,7 +1386,8 @@ class Application(Router):
     @classmethod
     async def _build_arguments(cls, endpoint: Callable, request: Request, path_params: dict[str, str], session: Any = None,
                                cache: dict[Callable, Any] | None = None, resolving: set[Callable] | None = None,
-                               async_session: AsyncSession | None = None) -> dict[str, Any]:
+                               async_session: AsyncSession | None = None,
+                               injected: dict[str, Any] | None = None) -> dict[str, Any]:
         cache = {} if cache is None else cache
         resolving = set() if resolving is None else resolving
         values: dict[str, Any] = {}
@@ -1382,6 +1398,9 @@ class Application(Router):
         form: dict[str, Any] = {}
         type_hints = endpoint_type_hints(endpoint)
         for name, parameter in inspect.signature(endpoint).parameters.items():
+            if injected is not None and name in injected:
+                values[name] = injected[name]
+                continue
             annotation = type_hints.get(name, parameter.annotation)
             file_shape = upload_file_shape(annotation)
             if file_shape is not None:
