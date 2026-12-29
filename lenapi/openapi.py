@@ -1,6 +1,7 @@
 """OpenAPI generation from lenApi routes and Pydantic models."""
 
 import inspect
+import json
 from html import escape
 from http import HTTPStatus
 from typing import Any
@@ -18,6 +19,39 @@ def _add_definitions(schema: dict[str, Any], components: dict[str, Any]) -> dict
     for name, definition in schema.pop("$defs", {}).items():
         components.setdefault(name, definition)
     return schema
+
+
+def response_example_schema(value: dict) -> dict[str, Any]:
+    """Build an OpenAPI schema from a JSON response example."""
+    def infer(item):
+        if item is None:
+            return {"type": "null"}
+        if isinstance(item, bool):
+            return {"type": "boolean"}
+        if isinstance(item, int):
+            return {"type": "integer"}
+        if isinstance(item, float):
+            return {"type": "number"}
+        if isinstance(item, str):
+            return {"type": "string"}
+        if isinstance(item, dict):
+            if any(not isinstance(key, str) for key in item):
+                raise ValueError("Response example keys must be strings")
+            return {"type": "object", "properties": {key: infer(val) for key, val in item.items()}}
+        if isinstance(item, list):
+            variants = []
+            for val in item:
+                schema = infer(val)
+                if schema not in variants:
+                    variants.append(schema)
+            items = variants[0] if len(variants) == 1 else ({"anyOf": variants} if variants else {})
+            return {"type": "array", "items": items}
+        raise ValueError("Response examples must contain JSON values")
+
+    if not isinstance(value, dict):
+        raise ValueError("Response example must be a dictionary")
+    json.dumps(value, allow_nan=False)
+    return infer(value)
 
 
 def _model_ref(model: type[BaseModel], components: dict[str, Any]) -> dict[str, str]:
@@ -62,7 +96,7 @@ def _auth_schemes(dependency, seen=None) -> dict[str, dict[str, str]]:
             schemes["WebhookTimestamp"] = {
                 "type": "apiKey", "in": "header", "name": dependency.timestamp_header
             }
-        if dependency.event_id_header and dependency.security_store is not None:
+        if dependency.event_id_header and dependency.sign_event_id:
             schemes["WebhookEventId"] = {
                 "type": "apiKey", "in": "header", "name": dependency.event_id_header
             }
@@ -162,9 +196,18 @@ def build_openapi(app, *, title: str, version: str) -> dict[str, Any]:
                 if getattr(annotation, "__module__", "").startswith("sqlalchemy"):
                     continue
                 if inspect.isclass(annotation) and issubclass(annotation, BaseModel):
+                    media = {"schema": _model_ref(annotation, components)}
+                    extra = annotation.model_config.get("json_schema_extra")
+                    if isinstance(extra, dict) and "example" in extra:
+                        media["example"] = extra["example"]
+                    elif isinstance(extra, dict) and "examples" in extra:
+                        media["examples"] = {
+                            f"example_{index + 1}": {"value": value}
+                            for index, value in enumerate(extra["examples"])
+                        }
                     request_body = {
                         "required": parameter.default is inspect.Parameter.empty,
-                        "content": {"application/json": {"schema": _model_ref(annotation, components)}},
+                        "content": {"application/json": media},
                     }
                     continue
                 if annotation is inspect.Parameter.empty:
@@ -209,9 +252,11 @@ def build_openapi(app, *, title: str, version: str) -> dict[str, Any]:
                     description = "Response"
                 entry = {"description": description}
                 if status not in (204, 304):
-                    entry["content"] = {
-                        "application/json": {"schema": _type_schema(schema, components)}
-                    }
+                    if isinstance(schema, dict):
+                        media = {"schema": response_example_schema(schema), "example": schema}
+                    else:
+                        media = {"schema": _type_schema(schema, components)}
+                    entry["content"] = {"application/json": media}
                 operation["responses"][str(status)] = entry
             paths.setdefault(route.path, {})[method.lower()] = operation
 
@@ -226,37 +271,27 @@ def build_openapi(app, *, title: str, version: str) -> dict[str, Any]:
     }
 
 
-def swagger_html(openapi_url: str) -> str:
+def swagger_html(openapi_url: str, asset_base: str = "/_lenapi/docs-assets") -> str:
+    # Escape script delimiters as well as JSON string characters.
+    url = json.dumps(openapi_url).replace("<", "\\u003c")
+    base = escape(asset_base, quote=True)
     return f'''<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>API docs</title>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
-  </head>
-  <body>
-    <div id="swagger-ui"></div>
-    <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
-    <script>
-      window.onload = () => SwaggerUIBundle({{ url: {openapi_url!r}, dom_id: '#swagger-ui' }});
-    </script>
-  </body>
-</html>'''
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API docs</title>
+<link rel="stylesheet" href="{base}/swagger-ui.css"></head>
+<body><div id="swagger-ui"></div>
+<script src="{base}/swagger-ui-bundle.js"></script>
+<script>window.onload = () => SwaggerUIBundle({{url: {url}, dom_id: "#swagger-ui", validatorUrl: null}});</script>
+</body></html>'''
 
 
-def redoc_html(openapi_url: str) -> str:
-    """Return a small ReDoc page that loads the app's OpenAPI document."""
-    escaped_url = escape(openapi_url, quote=True)
+def redoc_html(openapi_url: str, asset_base: str = "/_lenapi/docs-assets") -> str:
+    url = escape(openapi_url, quote=True)
+    base = escape(asset_base, quote=True)
     return f'''<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>API reference</title>
-  </head>
-  <body>
-    <redoc spec-url="{escaped_url}"></redoc>
-    <script src="https://cdn.jsdelivr.net/npm/redoc@2/bundles/redoc.standalone.js"></script>
-  </body>
-</html>'''
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API reference</title></head>
+<body><redoc disable-google-font spec-url="{url}"></redoc>
+<script src="{base}/redoc.standalone.js"></script></body></html>'''

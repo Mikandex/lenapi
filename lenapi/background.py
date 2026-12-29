@@ -33,6 +33,21 @@ _MEMORY_QUEUE_LOCK = threading.RLock()
 _MEMORY_QUEUE_JOBS: dict[str, dict[str, dict]] = {}
 
 
+def cleanup_memory_jobs():
+    """Remove completed jobs after their retention period."""
+    now = time.time()
+    with _MEMORY_QUEUE_LOCK:
+        for jobs in _MEMORY_QUEUE_JOBS.values():
+            expired = [
+                key for key, job in jobs.items()
+                if job["status"] in {"done", "failed", "cancelled"}
+                and job.get("completed_at") is not None
+                and job["completed_at"] + job.get("retention_seconds", 3600) <= now
+            ]
+            for key in expired:
+                jobs.pop(key, None)
+
+
 class BackgroundTasks:
     """Collect functions to run after the response body has been sent."""
 
@@ -536,7 +551,11 @@ class BackgroundQueue:
             if error is not None and job["attempts"] <= retries:
                 current.update(status="queued", available_at=now + delay * job["attempts"], last_error=error[:4000])
             else:
+                retention = 3600
+                if job["task_name"] == "lenapi.email.send" and self._email_service:
+                    retention = max(retention, self._email_service.retention(error is None))
                 current.update(status="done" if error is None else "failed", completed_at=now,
+                    retention_seconds=retention,
                     last_error=None if error is None else error[:4000],
                     payload=self._terminal_payload(job["task_name"], job["payload"], error is None))
 

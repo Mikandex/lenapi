@@ -186,9 +186,12 @@ def oidc(lookup):
     return OIDCAuth(lookup)
 
 
-def webhook(secret, *, tolerance_seconds=300, nonce_store=None):
+def webhook(secret, *, tolerance_seconds=300, security_store=None, nonce_store=None, **options):
     """Create webhook signature authentication."""
-    return WebhookAuth(secret, tolerance_seconds=tolerance_seconds, nonce_store=nonce_store)
+    return WebhookAuth(
+        secret, tolerance_seconds=tolerance_seconds,
+        security_store=security_store if security_store is not None else nonce_store, **options,
+    )
 
 
 def configure(

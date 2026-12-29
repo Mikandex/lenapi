@@ -10,6 +10,7 @@ from collections import Counter
 from .concurrency import call_sync_or_async
 from .security_store import SecurityStoreUnavailable
 from .ttl_store import BoundedTTLDict
+from .storage_config import MEMORY_MAX_ENTRIES
 
 log = logging.getLogger("lenapi.production")
 
@@ -132,6 +133,9 @@ class TimeoutMiddleware:
             nonlocal started
             if message["type"] == "http.response.start":
                 started = True
+                headers = {k.lower(): v for k, v in message.get("headers", [])}
+                if headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower() == b"text/event-stream":
+                    timer.reschedule(None)
             await send(message)
         timer = asyncio.timeout(self.seconds)
         try:
@@ -179,7 +183,7 @@ async def is_token_revoked(token, store):
 
 class MemoryMiddlewareStore:
     """Process-local TTL store for development and single-worker deployments."""
-    def __init__(self, *, max_entries=100_000):
+    def __init__(self, *, max_entries=MEMORY_MAX_ENTRIES):
         self._values = BoundedTTLDict(max_entries)
         self._lock = threading.Lock()
 
@@ -254,6 +258,12 @@ class TokenRevocationMiddleware:
                     return await _json(send, 401, "Token revoked")
             except SecurityStoreUnavailable:
                 return await _json(send, 503, "Token storage unavailable")
+        if scheme.lower() == "bearer":
+            async def recheck_revocation():
+                self.auth.decode_token(token)
+                if await self.store.get(_revocation_key(token)) is not None:
+                    raise ValueError("Token revoked")
+            scope.setdefault("lenapi.stream_checks", []).append(recheck_revocation)
         await self.app(scope, receive, send)
 
 

@@ -121,14 +121,33 @@ TOKEN = {
 ''',
     "main.py": '''"""Application routes."""
 
-from lenapi import LENAPI
+from lenapi import LENAPI, JSONResponse, Request
+from pydantic import BaseModel
 
 app = LENAPI()
 
 
-@app.get("/")
-def home():
-    return {"message": "lenApp is running"}
+class HealthResponse(BaseModel):
+    message: str
+    status_code: int
+    status: str
+
+
+@app.get("/health_check/", response_model=HealthResponse)
+async def health_check(request: Request):
+    """Health check endpoint."""
+    try:
+        return JSONResponse({
+            "message": "The server is working!",
+            "status_code": 200,
+            "status": "🟢",
+        }, status_code=200)
+    except Exception:
+        return JSONResponse({
+            "message": "The server is not working!",
+            "status_code": 500,
+            "status": "🔴",
+        }, status_code=500)
 ''',
     "app/__init__.py": '''"""Application package."""
 ''',
@@ -526,16 +545,7 @@ def _configure_email_settings(command, parser):
             "EMAIL_USE_TLS": "True",
             "EMAIL_USE_SSL": "False", "EMAIL_TIMEOUT": "30",
             "SAME_DOMAIN": "True", "ALLOW_EMAIL_DOMAINS": "[]",
-            "DISALLOWED_EMAIL_DOMAINS": "[]", "EMAIL_VERIFY_TLS": "True",
-            "EMAIL_MAX_MESSAGE_SIZE": "35 * 1024 * 1024",
-            "EMAIL_MAX_BODY_SIZE": "1024 * 1024", "EMAIL_MAX_RECIPIENTS": "50",
-            "EMAIL_MAX_CONCURRENT_SENDS": "5", "EMAIL_MAX_ATTACHMENT_SIZE": "10 * 1024 * 1024",
-            "EMAIL_MAX_TOTAL_ATTACHMENT_SIZE": "25 * 1024 * 1024", "EMAIL_MAX_ATTACHMENTS": "10",
-            "EMAIL_RETAIN_SENT": "False", "EMAIL_RETAIN_TIME": "3600",
-            "EMAIL_FAILED_RETENTION_SECONDS": "3600", "EMAIL_MAX_RETRIES": "1",
-            "EMAIL_RETRY_DELAY_SECONDS": "60", "EMAIL_RATE_LIMIT": '"100/minute"',
-            "EMAIL_ATTACHMENT_ROOTS": "[]", "EMAIL_QUEUE_KEY": 'os.getenv("EMAIL_QUEUE_KEY")',
-            "EMAIL_QUEUE_ALLOW_PLAINTEXT": "False",
+            "DISALLOWED_EMAIL_DOMAINS": "[]",
         },
         "email_imap": {
             "EMAIL_IMAP_HOST": '"imap.example.com"', "EMAIL_IMAP_PORT": "993",

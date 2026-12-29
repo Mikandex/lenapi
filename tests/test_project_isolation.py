@@ -345,7 +345,7 @@ async def check():
             assert [row.value for row in db.query(WinProbe).all()] == ['win']
         with child.database.session_factory() as db:
             assert [row.value for row in db.query(GamesProbe).all()] == ['games']
-        for path in ('/gamer/', '/gamer/docs/', '/gamer/redoc/', '/gamer/openapi.json'):
+        for path in ('/gamer/health_check/', '/gamer/docs/', '/gamer/redoc/', '/gamer/openapi.json'):
             response = await client.get(path)
             assert response.status_code == 200, (path, response.text)
         schema = (await client.get('/gamer/openapi.json')).json()

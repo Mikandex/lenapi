@@ -10,6 +10,10 @@ from sqlalchemy.exc import IntegrityError
 
 from .models import SECURITY_STORE_TABLE
 from .project import project_object_name
+from .storage_config import (
+    DATABASE_CLEANUP_ENABLED, DATABASE_CLEANUP_INTERVAL,
+    DATABASE_CLEANUP_BATCH_SIZE, DATABASE_CLEANUP_MAX_BATCHES,
+)
 
 
 class SecurityStoreUnavailable(RuntimeError):
@@ -22,9 +26,10 @@ class DatabaseSecurityStore:
     def __init__(self, engine) -> None:
         self.engine = engine
         self._cleanup_lock = threading.Lock()
-        self._next_cleanup = time.monotonic() + 300
+        self._next_cleanup = time.monotonic() + DATABASE_CLEANUP_INTERVAL
 
-    def _cleanup_expired(self, batch_size=1000, max_batches=10) -> int:
+    def _cleanup_expired(self, batch_size=DATABASE_CLEANUP_BATCH_SIZE,
+                         max_batches=DATABASE_CLEANUP_MAX_BATCHES) -> int:
         """Delete expired rows in bounded transactions."""
         now = time.time()
         removed = 0
@@ -46,13 +51,13 @@ class DatabaseSecurityStore:
                 break
         return removed
 
-    def _maybe_cleanup(self) -> None:
-        if time.monotonic() < self._next_cleanup or not self._cleanup_lock.acquire(blocking=False):
+    def _maybe_cleanup(self, force=False) -> None:
+        if not DATABASE_CLEANUP_ENABLED or (not force and time.monotonic() < self._next_cleanup) or not self._cleanup_lock.acquire(blocking=False):
             return
         try:
-            if time.monotonic() >= self._next_cleanup:
-                removed = self._cleanup_expired()
-                self._next_cleanup = time.monotonic() + (60 if removed >= 10_000 else 300)
+            if force or time.monotonic() >= self._next_cleanup:
+                self._cleanup_expired()
+                self._next_cleanup = time.monotonic() + DATABASE_CLEANUP_INTERVAL
         finally:
             self._cleanup_lock.release()
 
@@ -130,7 +135,7 @@ class DatabaseSecurityStore:
                 SECURITY_STORE_TABLE.c.key == self._key(key)
             ))
 
-    def _claim(self, key: str, ttl: int) -> int:
+    def _claim(self, key: str, ttl: int, value: str = "1") -> int:
         self._maybe_cleanup()
         if ttl <= 0:
             raise ValueError("ttl must be a positive number of seconds")
@@ -143,7 +148,7 @@ class DatabaseSecurityStore:
                     SECURITY_STORE_TABLE.c.expires_at <= now,
                 ))
                 connection.execute(insert(SECURITY_STORE_TABLE).values(
-                    key=digest, value="1", expires_at=now + ttl
+                    key=digest, value=value, expires_at=now + ttl
                 ))
             return 0
         except IntegrityError:
@@ -151,7 +156,29 @@ class DatabaseSecurityStore:
                 expires_at = connection.execute(
                     select(SECURITY_STORE_TABLE.c.expires_at).where(SECURITY_STORE_TABLE.c.key == digest)
                 ).scalar_one_or_none()
-            return max(1, int(expires_at - time.time() + 0.999)) if expires_at is not None else 0
+            return max(1, int(expires_at - time.time() + 0.999)) if expires_at is not None else 1
+
+    def _update_lease(self, key, owner, value, ttl):
+        now = time.time()
+        table = SECURITY_STORE_TABLE
+        with self.engine.begin() as connection:
+            condition = (table.c.key == self._key(key), table.c.value == owner,
+                         table.c.expires_at > now)
+            statement = (delete(table).where(*condition) if value is None else
+                         update(table).where(*condition).values(value=value, expires_at=now + ttl))
+            return connection.execute(statement).rowcount == 1
+
+    async def acquire_lease(self, key, owner, ttl):
+        try:
+            return await asyncio.to_thread(self._claim, key, ttl, owner) == 0
+        except Exception as exc:
+            raise SecurityStoreUnavailable("Database security storage is unavailable") from exc
+
+    async def update_lease(self, key, owner, value, ttl=0):
+        try:
+            return await asyncio.to_thread(self._update_lease, key, owner, value, ttl)
+        except Exception as exc:
+            raise SecurityStoreUnavailable("Database security storage is unavailable") from exc
 
     def _increment(self, key: str, window_seconds: int) -> tuple[int, int]:
         self._maybe_cleanup()
@@ -280,6 +307,26 @@ class RedisSecurityStore:
         except Exception as exc:
             raise SecurityStoreUnavailable("Redis security storage is unavailable") from exc
 
+    async def acquire_lease(self, key, owner, ttl):
+        try:
+            return bool(await self.client.set(self._key(key), owner, ex=ttl, nx=True))
+        except Exception as exc:
+            raise SecurityStoreUnavailable("Redis security storage is unavailable") from exc
+
+    async def update_lease(self, key, owner, value, ttl=0):
+        script = """
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        if ARGV[2] == 'delete' then return redis.call('DEL', KEYS[1]) end
+        redis.call('SET', KEYS[1], ARGV[3], 'EX', ARGV[4])
+        return 1
+        """
+        try:
+            return bool(await self.client.eval(script, 1, self._key(key), owner,
+                                               "delete" if value is None else "set",
+                                               value or "", ttl))
+        except Exception as exc:
+            raise SecurityStoreUnavailable("Redis security storage is unavailable") from exc
+
     async def increment(self, key: str, window_seconds: int) -> tuple[int, int]:
         if isinstance(window_seconds, bool) or not isinstance(window_seconds, int) or window_seconds <= 0:
             raise ValueError("window_seconds must be a positive integer")
@@ -307,9 +354,10 @@ class MongoSecurityStore:
         self.mongodb = mongodb
         self.collection = mongodb.collection(project_object_name("lenapi_security_store"))
         self._cleanup_lock = threading.Lock()
-        self._next_cleanup = time.monotonic() + 300
+        self._next_cleanup = time.monotonic() + DATABASE_CLEANUP_INTERVAL
 
-    def _cleanup_expired(self, batch_size=1000, max_batches=10) -> int:
+    def _cleanup_expired(self, batch_size=DATABASE_CLEANUP_BATCH_SIZE,
+                         max_batches=DATABASE_CLEANUP_MAX_BATCHES) -> int:
         now = time.time()
         removed = 0
         for _ in range(max_batches):
@@ -326,13 +374,13 @@ class MongoSecurityStore:
                 break
         return removed
 
-    def _maybe_cleanup(self) -> None:
-        if time.monotonic() < self._next_cleanup or not self._cleanup_lock.acquire(blocking=False):
+    def _maybe_cleanup(self, force=False) -> None:
+        if not DATABASE_CLEANUP_ENABLED or (not force and time.monotonic() < self._next_cleanup) or not self._cleanup_lock.acquire(blocking=False):
             return
         try:
-            if time.monotonic() >= self._next_cleanup:
-                removed = self._cleanup_expired()
-                self._next_cleanup = time.monotonic() + (60 if removed >= 10_000 else 300)
+            if force or time.monotonic() >= self._next_cleanup:
+                self._cleanup_expired()
+                self._next_cleanup = time.monotonic() + DATABASE_CLEANUP_INTERVAL
         finally:
             self._cleanup_lock.release()
 
@@ -373,7 +421,7 @@ class MongoSecurityStore:
     def _delete(self, key: str) -> None:
         self.collection.delete_one({"_id": self._key(key)})
 
-    def _claim(self, key: str, ttl: int) -> int:
+    def _claim(self, key: str, ttl: int, value: str = "1") -> int:
         self._maybe_cleanup()
         if ttl <= 0:
             raise ValueError("ttl must be a positive number of seconds")
@@ -383,7 +431,7 @@ class MongoSecurityStore:
         try:
             self.collection.insert_one({
                 "_id": digest,
-                "value": "1",
+                "value": value,
                 "expires_at": now + ttl,
             })
             return 0
@@ -439,6 +487,27 @@ class MongoSecurityStore:
     async def claim(self, key: str, ttl: int) -> int:
         try:
             return await asyncio.to_thread(self._claim, key, ttl)
+        except Exception as exc:
+            raise SecurityStoreUnavailable("MongoDB security storage is unavailable") from exc
+
+    def _update_lease(self, key, owner, value, ttl):
+        now = time.time()
+        condition = {"_id": self._key(key), "value": owner, "expires_at": {"$gt": now}}
+        if value is None:
+            return self.collection.delete_one(condition).deleted_count == 1
+        return self.collection.update_one(
+            condition, {"$set": {"value": value, "expires_at": now + ttl}}
+        ).matched_count == 1
+
+    async def acquire_lease(self, key, owner, ttl):
+        try:
+            return await asyncio.to_thread(self._claim, key, ttl, owner) == 0
+        except Exception as exc:
+            raise SecurityStoreUnavailable("MongoDB security storage is unavailable") from exc
+
+    async def update_lease(self, key, owner, value, ttl=0):
+        try:
+            return await asyncio.to_thread(self._update_lease, key, owner, value, ttl)
         except Exception as exc:
             raise SecurityStoreUnavailable("MongoDB security storage is unavailable") from exc
 

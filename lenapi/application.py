@@ -1,5 +1,6 @@
 """ASGI application, routers, and route dispatch."""
 
+import asyncio
 import inspect
 from importlib import import_module
 import hashlib
@@ -25,7 +26,7 @@ from .request import (
 from .response import FileResponse, HTTPException, JSONResponse, Response
 from .dependencies import Depends
 from .concurrency import call_sync_or_async
-from .openapi import build_openapi, redoc_html, swagger_html
+from .openapi import build_openapi, redoc_html, swagger_html, response_example_schema
 from .parameters import Body, File
 from .database import AsyncDatabase, Database
 from .mongodb import MongoDatabase
@@ -39,7 +40,13 @@ from .models import (
     set_current_session,
 )
 from .security_store import SecurityStoreUnavailable, create_security_store
-from .background import BackgroundTasks
+from .security_store import DatabaseSecurityStore, MongoSecurityStore
+from .storage_config import (
+    DATABASE_CLEANUP_ENABLED, DATABASE_CLEANUP_INTERVAL,
+    MEMORY_CLEANUP_INTERVAL, RATE_LIMIT_MAX_ENTRIES,
+)
+from .ttl_store import BoundedTTLDict, MemoryStoreFull, cleanup_memory_stores
+from .background import BackgroundTasks, cleanup_memory_jobs
 from .logging import get_logger
 from .service import Cache, WebSocket, WebSocketDisconnect
 from .docs_guard import DocsGuard, render_login_page
@@ -157,7 +164,10 @@ class Route:
             ):
                 raise ValueError("responses must map HTTP status codes from 200 to 599 to schemas")
             for schema in responses.values():
-                TypeAdapter(schema)
+                if isinstance(schema, dict):
+                    response_example_schema(schema)
+                else:
+                    TypeAdapter(schema)
         self.responses = dict(responses or {})
         self.request_body = request_body
         self.include_in_schema = include_in_schema
@@ -231,6 +241,14 @@ class Router:
         """Resolve the hosting application's OTP service inside a route."""
         from .otp import current_otp
         return current_otp()
+
+    @property
+    def events(self):
+        """Shared Redis event hub for this application."""
+        if not hasattr(self, "_event_hub"):
+            from .events import EventHub
+            self._event_hub = EventHub(self.redis_url)
+        return self._event_hub
 
     @property
     def email(self):
@@ -384,6 +402,14 @@ class Application(Router):
     """An ASGI app with Pydantic validation and optional SQLAlchemy Session injection."""
 
     @property
+    def events(self):
+        """Shared Redis event hub for this application."""
+        if not hasattr(self, "_event_hub"):
+            from .events import EventHub
+            self._event_hub = EventHub(self.redis_url)
+        return self._event_hub
+
+    @property
     def email(self):
         if not hasattr(self, "_email_service"):
             from .email_service import EmailService
@@ -466,6 +492,7 @@ class Application(Router):
         self.docs_url = docs_url
         self.redoc_url = redoc_url
         self.openapi_url = openapi_url
+        self._event_stream_state = {"active": 0}
         self.safe_guard_docs_url = bool(safe_guard_docs_url)
         self._docs_guard_paths = {
             normalized
@@ -477,7 +504,7 @@ class Application(Router):
         self.docs_cookie_secure = docs_cookie_secure
         self.docs_login_max_attempts = docs_login_max_attempts
         self.docs_login_window_seconds = docs_login_window_seconds
-        self._docs_login_attempts: dict[str, tuple[float, int]] = {}
+        self._docs_login_attempts = BoundedTTLDict(4096)
         self._docs_login_lock = threading.Lock()
         self.project_namespace = project_namespace
         if self.safe_guard_docs_url and self.docs_url is None:
@@ -513,8 +540,8 @@ class Application(Router):
         )
         self.max_request_body_size = max_request_body_size
         self.request_body_timeout = float(request_body_timeout) if request_body_timeout is not None else None
-        self._throttle_until: dict[tuple[str, str], float] = {}
-        self._rate_limit_counters: dict[str, tuple[float, int]] = {}
+        self._throttle_until = BoundedTTLDict(RATE_LIMIT_MAX_ENTRIES)
+        self._rate_limit_counters = BoundedTTLDict(RATE_LIMIT_MAX_ENTRIES)
         self._throttle_lock = threading.Lock()
         self.user_middleware: list[tuple[type, dict[str, Any]]] = []
         self._middleware_stack = None
@@ -671,6 +698,20 @@ class Application(Router):
         root_path = scope.get("root_path", "").rstrip("/")
         external_openapi_url = f"{root_path}{self.openapi_url}" if root_path and self.openapi_url else self.openapi_url
         route_scope = scope
+        route_scope["lenapi.event_stream_state"] = self._event_stream_state
+        asset_prefix = "/_lenapi/docs-assets/"
+        if path.startswith(asset_prefix) and method in {"GET", "HEAD"}:
+            name = path[len(asset_prefix):]
+            types = {"swagger-ui.css": "text/css", "swagger-ui-bundle.js": "text/javascript",
+                     "redoc.standalone.js": "text/javascript"}
+            if name in types:
+                asset = Path(__file__).parent / "static" / "docs" / name
+                response = Response(asset.read_bytes() if method == "GET" else b"",
+                                    media_type=types[name], headers={
+                                        "cache-control": "public, max-age=86400",
+                                        "x-content-type-options": "nosniff"})
+                await response(route_scope, receive, send)
+                return
         try:
             admin_response = await self.admin_console.dispatch(scope, receive)
         except Exception:
@@ -691,7 +732,7 @@ class Application(Router):
                 await guarded_response(scope, receive, send)
                 return
         if self.docs_url is not None and self.openapi_url is not None and path in {self.docs_url, self.docs_url.rstrip("/")} and method == "GET":
-            page = swagger_html(external_openapi_url)
+            page = swagger_html(external_openapi_url, f"{root_path}/_lenapi/docs-assets")
             if self.safe_guard_docs_url:
                 signout_path = f"{root_path}/logout" or "/logout"
                 signout = f'''<form method="post" action="{signout_path}" style="position:fixed;right:18px;top:14px;z-index:9999">
@@ -704,7 +745,7 @@ class Application(Router):
         if self.redoc_url is not None and self.openapi_url is not None and path in {
             self.redoc_url, self.redoc_url.rstrip("/")
         } and method == "GET":
-            page = redoc_html(external_openapi_url)
+            page = redoc_html(external_openapi_url, f"{root_path}/_lenapi/docs-assets")
             if self.safe_guard_docs_url:
                 signout_path = f"{root_path}/logout" or "/logout"
                 signout = f'''<form method="post" action="{signout_path}" style="position:fixed;right:18px;top:14px;z-index:9999">
@@ -789,7 +830,7 @@ class Application(Router):
                     )
                     await response(scope, receive, send)
                     return
-            route_scope = {**scope, "path_params": raw_params}
+            route_scope = {**scope, "path_params": raw_params, "lenapi.app": self}
             request = Request(
                 route_scope,
                 receive,
@@ -833,6 +874,14 @@ class Application(Router):
                     )
                     identity = await call_sync_or_async(auth_dependency, **auth_kwargs)
                     dependency_cache[auth_dependency] = identity
+                    async def recheck_stream_auth():
+                        current = await call_sync_or_async(auth_dependency, **auth_kwargs)
+                        if current is None or current is False:
+                            raise HTTPException(401, "Authentication expired")
+                        if getattr(route, "policies", None):
+                            from .policies import enforce_route_policy
+                            await enforce_route_policy(route.policies, request, current, route.auth)
+                    route_scope.setdefault("lenapi.stream_checks", []).append(recheck_stream_auth)
                     response = await self._enforce_rate_limits(
                         route, request, identity, scopes={"authenticated"}
                     )
@@ -874,7 +923,7 @@ class Application(Router):
                         )
                         if schema is not None:
                             try:
-                                adapter = TypeAdapter(schema)
+                                adapter = TypeAdapter(dict if isinstance(schema, dict) else schema)
                                 result = adapter.validate_python(
                                     result, from_attributes=True
                                 )
@@ -933,6 +982,17 @@ class Application(Router):
                         logger.error("Unhandled application error for %s %s", method, path)
                     response = JSONResponse({"detail": "Internal Server Error"}, status_code=500)
             finally:
+                # Commit webhook deduplication only after successful handler completion.
+                for store, key, owner, renewal, ttl in request.scope.get("lenapi.webhook_claims", ()):
+                    renewal.cancel()
+                    await asyncio.gather(renewal, return_exceptions=True)
+                    try:
+                        success = response is not None and 200 <= response.status_code < 300
+                        owned = await store.update_lease(key, owner, "1" if success else None, ttl)
+                        if success and not owned:
+                            response = JSONResponse({"detail": "Webhook processing lease lost"}, status_code=503)
+                    except SecurityStoreUnavailable:
+                        response = JSONResponse({"detail": "Webhook storage unavailable"}, status_code=503)
                 reset_current_request(request_token)
                 reset_current_database_backend(database_backend_token)
                 if session_token is not None:
@@ -1089,25 +1149,14 @@ class Application(Router):
         """Bound docs-login guesses per client IP in this worker (memory mode)."""
         now = time.monotonic()
         with self._docs_login_lock:
-            if len(self._docs_login_attempts) >= 4096:
-                self._docs_login_attempts = {
-                    key: value for key, value in self._docs_login_attempts.items()
-                    if now - value[0] < self.docs_login_window_seconds
-                }
             record = self._docs_login_attempts.get(client_ip)
-            if record is not None:
-                started, attempts = record
-                elapsed = now - started
-                if elapsed >= self.docs_login_window_seconds:
-                    record = None
-                elif attempts >= self.docs_login_max_attempts:
-                    return max(1, math.ceil(self.docs_login_window_seconds - elapsed))
-            if record is None:
-                if len(self._docs_login_attempts) >= 4096 and client_ip not in self._docs_login_attempts:
-                    return self.docs_login_window_seconds
-                self._docs_login_attempts[client_ip] = (now, 1)
-            else:
-                self._docs_login_attempts[client_ip] = (record[0], record[1] + 1)
+            expires, attempts = record or (now + self.docs_login_window_seconds, 0)
+            if attempts >= self.docs_login_max_attempts:
+                return max(1, math.ceil(expires - now))
+            try:
+                self._docs_login_attempts[client_ip] = (expires, attempts + 1)
+            except MemoryStoreFull:
+                return self.docs_login_window_seconds
         return 0
 
     async def _claim_docs_login_shared(self, client_ip: str) -> int:
@@ -1237,14 +1286,26 @@ class Application(Router):
         while True:
             message = await receive()
             if message["type"] == "lifespan.startup":
+                if getattr(self, "_cleanup_task", None) is None:
+                    self._cleanup_task = asyncio.create_task(self._run_storage_cleanup())
                 await send({"type": "lifespan.startup.complete"})
             elif message["type"] == "lifespan.shutdown":
+                task = getattr(self, "_cleanup_task", None)
+                if task is not None:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                    self._cleanup_task = None
                 visited = set()
 
                 async def close_tree(application):
                     if id(application) in visited:
                         return
                     visited.add(id(application))
+                    if hasattr(application, "_event_hub"):
+                        await application._event_hub.close()
                     if application.security_storage == "redis":
                         await application.security_store.close()
                     await application.cache.close()
@@ -1262,21 +1323,62 @@ class Application(Router):
                 await close_tree(self)
                 await send({"type": "lifespan.shutdown.complete"})
 
+    async def _run_storage_cleanup(self):
+        """Purge idle memory stores and expired database security records."""
+        async def memory_cleanup():
+            while True:
+                await asyncio.sleep(MEMORY_CLEANUP_INTERVAL)
+                cleanup_memory_stores()
+                cleanup_memory_jobs()
+
+        async def database_cleanup():
+            while True:
+                await asyncio.sleep(DATABASE_CLEANUP_INTERVAL)
+                applications, seen_apps, seen_stores = [self], set(), set()
+                while applications:
+                    app = applications.pop()
+                    if id(app) in seen_apps:
+                        continue
+                    seen_apps.add(id(app))
+                    applications.extend(app._mounted_apps.values())
+                    for store in (
+                        app.security_store, app.cache._store,
+                        getattr(app, "_policy_database_store", None),
+                    ):
+                        if not isinstance(store, (DatabaseSecurityStore, MongoSecurityStore)):
+                            continue
+                        if id(store) in seen_stores:
+                            continue
+                        seen_stores.add(id(store))
+                        try:
+                            await asyncio.to_thread(store._maybe_cleanup, True)
+                        except Exception:
+                            logger.warning("Database cleanup failed", exc_info=True)
+
+        tasks = [asyncio.create_task(memory_cleanup())]
+        if DATABASE_CLEANUP_ENABLED:
+            tasks.append(asyncio.create_task(database_cleanup()))
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _claim_ip_flag(self, route: str, client_ip: str, cool_time: int) -> int:
         if self.security_storage in {"database", "redis"}:
             return await self.security_store.claim(f"ip_flag:{route}:{client_ip}", cool_time)
         key = (route, client_ip)
         now = time.monotonic()
         with self._throttle_lock:
-            if len(self._throttle_until) > 4096:
-                self._throttle_until = {
-                    item: expiry for item, expiry in self._throttle_until.items() if expiry > now
-                }
-            retry_after = self._throttle_until.get(key, 0.0) - now
-            if retry_after <= 0:
-                self._throttle_until[key] = now + cool_time
-                return 0
-            return math.ceil(retry_after)
+            entry = self._throttle_until.get(key)
+            if entry is not None:
+                return max(1, math.ceil(entry[0] - now))
+            try:
+                self._throttle_until[key] = (now + cool_time, True)
+            except MemoryStoreFull as exc:
+                raise SecurityStoreUnavailable("Memory security storage is full") from exc
+            return 0
 
     @staticmethod
     def _authenticated_principal(identity: Any) -> str:
@@ -1302,20 +1404,13 @@ class Application(Router):
             return await self.security_store.increment(key, window_seconds)
         now = time.monotonic()
         with self._throttle_lock:
-            if len(self._rate_limit_counters) >= 8192:
-                self._rate_limit_counters = {
-                    item: record for item, record in self._rate_limit_counters.items()
-                    if record[0] > now
-                }
             record = self._rate_limit_counters.get(key)
-            if record is None or record[0] <= now:
-                if len(self._rate_limit_counters) >= 8192 and key not in self._rate_limit_counters:
-                    return 1, window_seconds
-                self._rate_limit_counters[key] = (now + window_seconds, 1)
-                return 1, window_seconds
-            expires_at, count = record
+            expires_at, count = record or (now + window_seconds, 0)
             count += 1
-            self._rate_limit_counters[key] = (expires_at, count)
+            try:
+                self._rate_limit_counters[key] = (expires_at, count)
+            except MemoryStoreFull as exc:
+                raise SecurityStoreUnavailable("Memory rate limit storage is full") from exc
             return count, max(1, math.ceil(expires_at - now))
 
     async def _enforce_rate_limits(
@@ -1334,7 +1429,10 @@ class Application(Router):
                 principal = request.client_ip or "unknown"
             raw_key = f"rate_limit:{request.method.upper()}:{route.path}:{limit.scope}:{principal}"
             key = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
-            count, retry_after = await self._claim_rate_limit(key, limit.window_seconds)
+            try:
+                count, retry_after = await self._claim_rate_limit(key, limit.window_seconds)
+            except SecurityStoreUnavailable:
+                return JSONResponse({"detail": "Rate limit storage unavailable"}, status_code=503)
             if count > limit.count:
                 return JSONResponse(
                     {"detail": "Too many requests"},

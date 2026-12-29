@@ -8,8 +8,6 @@ databases, Redis, or provider credentials.
 import asyncio
 import base64
 from datetime import date, datetime, time as time_type, timedelta
-import hashlib
-import hmac
 import importlib
 import json
 import threading
@@ -49,6 +47,7 @@ from lenapi import (
     create_authenticator,
     hash_api_key,
     hmac_request_signature,
+    webhook_signature,
     make_api_key,
     make_password,
     check_password,
@@ -736,28 +735,30 @@ def test_hmac_and_webhook_signatures_reject_replay_and_deduplicate_events():
     assert asgi_request(app, "/signed", method="POST", body=body, headers=signed_headers)[0] == 200
     assert asgi_request(app, "/signed", method="POST", body=body, headers=signed_headers)[0] == 401
 
-    class ClaimStore:
-        seen = set()
-        async def claim(self, key, ttl):
-            duplicate = key in self.seen
-            self.seen.add(key)
-            return int(duplicate)
+    from lenapi.service import Cache
 
-    store = ClaimStore()
+    store = Cache()
     webhook = WebhookAuth(secret, security_store=store, provider="test")
-    webhook_signature = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    webhook_sig = webhook_signature(secret, body, event_id="event-1", timestamp=now)
     hook_app = make_app()
+    attempts = []
 
     @hook_app.post("/hook")
     async def hook(identity=Depends(webhook)):
+        attempts.append(identity["event_id"])
+        if len(attempts) == 1:
+            raise HTTPException(500, "Processing failed")
         return identity
 
-    headers = [(b"x-webhook-signature", webhook_signature.encode()), (b"x-webhook-id", b"event-1")]
+    headers = [(b"x-webhook-signature", webhook_sig.encode()),
+               (b"x-webhook-id", b"event-1"), (b"x-webhook-timestamp", now.encode())]
+    assert asgi_request(hook_app, "/hook", method="POST", body=body, headers=headers)[0] == 500
     assert asgi_request(hook_app, "/hook", method="POST", body=body, headers=headers)[0] == 200
-    assert asgi_request(hook_app, "/hook", method="POST", body=body, headers=headers)[0] == 200
-    assert json.loads(asgi_request(hook_app, "/hook", method="POST", body=body, headers=headers)[2])[
-        "detail"
-    ] == "Webhook event already received"
+    duplicate = asgi_request(hook_app, "/hook", method="POST", body=body, headers=headers)
+    assert json.loads(duplicate[2])["detail"] == "Webhook event already received"
+    assert attempts == ["event-1", "event-1"]
+    tampered = [(k, b"event-2" if k == b"x-webhook-id" else v) for k, v in headers]
+    assert asgi_request(hook_app, "/hook", method="POST", body=body, headers=tampered)[0] == 401
     app.database.close()
     hook_app.database.close()
 
@@ -953,6 +954,14 @@ def test_model_fields_defaults_uuid_unique_indexes_and_all_crud_helpers(tmp_path
         assert one.id == 1 and isinstance(one.public_id, uuid.UUID) and one.active is True
         assert FeatureRecord.get(name="Ada").get().info == {"active": True}
         assert FeatureRecord.get_or_404(name="Grace").amount == Decimal("25.00")
+        assert FeatureRecord.get_or_none(name="Grace").amount == Decimal("25.00")
+        assert FeatureRecord.get_or_none(name="missing") is None
+        assert FeatureRecord.get_or_none(name="' OR 1=1 --") is None
+        with pytest.raises(ValueError, match="Unknown field"):
+            FeatureRecord.get_or_none(**{"name; DROP TABLE records": "x"})
+        from sqlalchemy.exc import MultipleResultsFound
+        with pytest.raises(MultipleResultsFound):
+            FeatureRecord.get_or_none()
         with pytest.raises(HTTPException) as missing_sync_get:
             FeatureRecord.get_or_404(name="missing")
         assert missing_sync_get.value.status_code == 404
@@ -983,6 +992,49 @@ def test_model_fields_defaults_uuid_unique_indexes_and_all_crud_helpers(tmp_path
         db.close()
 
 
+def test_last_sync_and_async_queries(tmp_path):
+    db = Database(f"sqlite:///{tmp_path / 'last-sync.db'}")
+    FeatureRecord.__table__.create(db.engine)
+    session = db.session()
+    token = set_current_session(session)
+    try:
+        for name, group in (("Ada", "a"), ("Grace", "b"), ("Alan", "a")):
+            FeatureRecord.create(name=name, group=group)
+        assert FeatureRecord.get(group="a").last().name == "Alan"
+        assert FeatureRecord.get(group="a").order("-id").last().name == "Ada"
+        assert FeatureRecord.filter().order("group").last().name == "Grace"
+        assert FeatureRecord.filter().order("id").limit(2).last().name == "Grace"
+        assert FeatureRecord.filter().order("id").offset(1).limit(1).last().name == "Grace"
+        assert FeatureRecord.filter().limit(0).last() is None
+        assert FeatureRecord.filter().offset(10).last() is None
+        assert FeatureRecord.get(name="missing").last() is None
+        assert FeatureRecord.get().values("name").last() == "Alan"
+    finally:
+        reset_current_session(token)
+        session.close()
+        db.close()
+
+    async def check_async():
+        db = AsyncDatabase(f"sqlite+aiosqlite:///{tmp_path / 'last-async.db'}")
+        try:
+            async with db.engine.begin() as connection:
+                await connection.run_sync(FeatureRecord.__table__.create)
+            async with db.session() as session:
+                for name, group in (("Ada", "a"), ("Grace", "b"), ("Alan", "a")):
+                    await FeatureRecord.acreate(session=session, name=name, group=group)
+                assert (await FeatureRecord.aget(session=session, group="a").last()).name == "Alan"
+                assert (await FeatureRecord.aget(session=session, group="a").order("-id").last()).name == "Ada"
+                assert (await FeatureRecord.afilter().order("group").last(session=session)).name == "Grace"
+                assert (await FeatureRecord.afilter().order("id").limit(2).last(session=session)).name == "Grace"
+                assert await FeatureRecord.afilter().limit(0).last(session=session) is None
+                assert await FeatureRecord.aget(session=session, name="missing").last() is None
+                assert await FeatureRecord.aget(session=session).values("name").last(session=session) == "Alan"
+        finally:
+            await db.close()
+
+    asyncio.run(check_async())
+
+
 def test_async_crud_or_404_and_upsert_helpers(tmp_path):
     async def run():
         db = AsyncDatabase(f"sqlite+aiosqlite:///{tmp_path / 'async-crud-helpers.db'}")
@@ -994,6 +1046,13 @@ def test_async_crud_or_404_and_upsert_helpers(tmp_path):
                     session=session, name="Ada async", group="logic"
                 )
                 assert ada.id is not None
+                assert (await FeatureRecord.aget_or_none(
+                    session=session, name="Ada async"
+                )).id == ada.id
+                assert await FeatureRecord.aget_or_none(session=session, name="missing") is None
+                assert await FeatureRecord.aget_or_none(session=session, name="' OR 1=1 --") is None
+                with pytest.raises(ValueError, match="Unknown field"):
+                    await FeatureRecord.aget_or_none(session=session, **{"name; DROP TABLE records": "x"})
                 assert (await FeatureRecord.aget_or_404(
                     session=session, name="Ada async"
                 )).group == "logic"
@@ -1011,6 +1070,9 @@ def test_async_crud_or_404_and_upsert_helpers(tmp_path):
                     session=session, name="Turing async", defaults={"group": "math"}
                 )
                 assert created is True and created_record.group == "math"
+                from sqlalchemy.exc import MultipleResultsFound
+                with pytest.raises(MultipleResultsFound):
+                    await FeatureRecord.aget_or_none(session=session)
 
                 updated = await FeatureRecord.acreate_update(
                     {"group": "updated"}, session=session, name="Ada async"
@@ -1704,3 +1766,69 @@ def test_statistical_aggregates_sync_async(tmp_path):
         finally:
             await db.close()
     asyncio.run(run())
+
+
+def test_webhook_lease_ownership_cache_and_database(tmp_path):
+    from lenapi.models import SECURITY_STORE_TABLE
+    from lenapi.service import Cache
+    db = Database(f"sqlite:///{tmp_path / 'leases.db'}")
+    SECURITY_STORE_TABLE.create(db.engine)
+
+    async def check(store):
+        assert await store.acquire_lease("event", "owner-a", 30)
+        assert not await store.acquire_lease("event", "owner-b", 30)
+        assert not await store.update_lease("event", "owner-b", None)
+        assert await store.update_lease("event", "owner-a", "owner-a", 30)
+        assert await store.update_lease("event", "owner-a", "1", 60)
+        assert not await store.update_lease("event", "owner-a", None)
+        assert await store.get("event") == "1"
+
+    try:
+        asyncio.run(check(Cache()))
+        asyncio.run(check(DatabaseSecurityStore(db.engine)))
+    finally:
+        db.close()
+
+
+def test_webhook_renews_lease_while_processing():
+    import httpx
+    from lenapi.service import Cache
+
+    secret = "r" * 32
+    body = b'{"event":"created"}'
+    timestamp = str(int(time.time()))
+    signature = webhook_signature(secret, body, event_id="renew-1", timestamp=timestamp)
+    hook_app = make_app()
+    hook = WebhookAuth(secret, security_store=Cache(), deduplication_ttl=1)
+    calls = []
+
+    async def run():
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        @hook_app.post("/renew")
+        async def endpoint(identity=Depends(hook)):
+            calls.append(identity["event_id"])
+            started.set()
+            await finish.wait()
+            return {"ok": True}
+
+        headers = {"x-webhook-signature": signature, "x-webhook-id": "renew-1",
+                   "x-webhook-timestamp": timestamp}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=hook_app),
+                                     base_url="http://test") as client:
+            first = asyncio.create_task(client.post("/renew", content=body, headers=headers))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            try:
+                await asyncio.sleep(1.2)
+                second = await client.post("/renew", content=body, headers=headers)
+                assert second.status_code == 409
+            finally:
+                finish.set()
+            assert (await first).status_code == 200
+            assert (await client.post("/renew", content=body, headers=headers)).status_code == 200
+            assert calls == ["renew-1"]
+
+    try:
+        asyncio.run(run())
+    finally:
+        hook_app.database.close()

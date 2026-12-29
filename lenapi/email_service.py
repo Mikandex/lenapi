@@ -7,6 +7,7 @@ import imaplib
 import json
 import mimetypes
 import os
+from .ttl_store import BoundedTTLDict
 import poplib
 import re
 import smtplib
@@ -15,12 +16,25 @@ import stat
 import threading
 import time
 from datetime import datetime
+from functools import cached_property
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 from pathlib import Path
 
+from dotenv import dotenv_values
+
 from .response import HTTPException
+
+
+_EMAIL_ENV_SETTINGS = frozenset({
+    "EMAIL_VERIFY_TLS", "EMAIL_MAX_MESSAGE_SIZE", "EMAIL_MAX_BODY_SIZE",
+    "EMAIL_MAX_RECIPIENTS", "EMAIL_MAX_CONCURRENT_SENDS", "EMAIL_MAX_ATTACHMENT_SIZE",
+    "EMAIL_MAX_TOTAL_ATTACHMENT_SIZE", "EMAIL_MAX_ATTACHMENTS", "EMAIL_RETAIN_SENT",
+    "EMAIL_RETAIN_TIME", "EMAIL_FAILED_RETENTION_SECONDS", "EMAIL_MAX_RETRIES",
+    "EMAIL_RETRY_DELAY_SECONDS", "EMAIL_RATE_LIMIT", "EMAIL_ATTACHMENT_ROOTS",
+    "EMAIL_QUEUE_KEY", "EMAIL_QUEUE_ALLOW_PLAINTEXT",
+})
 
 
 class PartialDeliveryError(RuntimeError):
@@ -106,9 +120,29 @@ class EmailService:
         self._slots = None
         self._slots_lock = threading.Lock()
         self._rate_lock = threading.Lock()
-        self._rate_windows = {}
+        self._rate_windows = BoundedTTLDict()
+
+    @cached_property
+    def _email_env_file(self):
+        root = Path(getattr(self.settings, "BASE_DIR", Path.cwd()))
+        return dotenv_values(root / ".env")
 
     def _setting(self, name, default=None):
+        if name in _EMAIL_ENV_SETTINGS:
+            value = os.environ.get(name)
+            if value is None:
+                value = self._email_env_file.get(name)
+            if value is None:
+                return default
+            if isinstance(default, bool):
+                if value.lower() not in ("true", "false"):
+                    raise ValueError(f"{name} must be true or false")
+                return value.lower() == "true"
+            if isinstance(default, int):
+                return int(value)
+            if isinstance(default, list):
+                return json.loads(value)
+            return value
         if self.settings is not None and hasattr(self.settings, name):
             return getattr(self.settings, name)
         value = os.getenv(name)
@@ -180,12 +214,10 @@ class EmailService:
         limit, seconds = rate
         now = time.monotonic()
         with self._rate_lock:
-            start, count = self._rate_windows.get(seconds, (now, 0))
-            if now - start >= seconds:
-                start, count = now, 0
+            expires, count = self._rate_windows.get(seconds, (now + seconds, 0))
             if count >= limit:
                 raise TimeoutError("Email rate limit exceeded")
-            self._rate_windows[seconds] = (start, count + 1)
+            self._rate_windows[seconds] = (expires, count + 1)
 
     def _prepare(self, *, to, subject, message="", html_format=None, cc=None, bcc=None,
                  attachments=None, email_from=None):

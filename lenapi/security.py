@@ -1,5 +1,6 @@
 """Small HS256 JWT authentication helper for protected lenApi routes."""
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -159,7 +160,7 @@ class JWTAuth:
         self.allow_multiple_sessions = allow_multiple_sessions
         self.login_field = login_field
         self._refresh_namespace = hashlib.sha256(key).hexdigest()[:32]
-        self._used_refresh_tokens: dict[str, float] = {}
+        self._used_refresh_tokens = BoundedTTLDict()
         self._refresh_lock = threading.Lock()
 
     async def resolve_user(self, identity: dict[str, Any]):
@@ -368,15 +369,13 @@ class JWTAuth:
             if used:
                 raise ValueError("Refresh token has already been used")
             return
-        now = time.time()
         with self._refresh_lock:
-            self._used_refresh_tokens = {
-                item: expires_at for item, expires_at in self._used_refresh_tokens.items()
-                if expires_at > now
-            }
-            if token_id in self._used_refresh_tokens:
+            if self._used_refresh_tokens.get(token_id) is not None:
                 raise ValueError("Refresh token has already been used")
-            self._used_refresh_tokens[token_id] = expiration
+            try:
+                self._used_refresh_tokens[token_id] = (time.monotonic() + ttl, True)
+            except MemoryStoreFull as exc:
+                raise HTTPException(503, "Refresh token storage unavailable") from exc
 
     def router(self, authenticate=None, *, throttle: dict[str, str] | None = None,
                security_store=None):
@@ -710,6 +709,26 @@ class OIDCAuth(OpaqueBearerAuth):
     """Validate an OIDC access token through a provider SDK or token introspector."""
 
 
+_WEBHOOK_ID = re.compile(r"^[A-Za-z0-9_:-]{1,128}$")
+
+
+def webhook_signature(secret: str | bytes, body: bytes, *, event_id: str,
+                      timestamp: str | None = None) -> str:
+    """Sign the event ID, optional timestamp, and exact webhook body bytes."""
+    key = secret.encode("utf-8") if isinstance(secret, str) else secret
+    if not isinstance(key, bytes) or len(key) < 32:
+        raise ValueError("Webhook secret must be at least 32 bytes")
+    if not isinstance(body, bytes) or not isinstance(event_id, str) or not _WEBHOOK_ID.fullmatch(event_id):
+        raise ValueError("Invalid webhook body or event ID")
+    if timestamp is not None and (
+        not isinstance(timestamp, str) or not timestamp.isascii()
+        or not timestamp.isdigit() or len(timestamp) > 12
+    ):
+        raise ValueError("Invalid webhook timestamp")
+    prefix = (timestamp + "." if timestamp is not None else "") + event_id + "."
+    return _hmac.new(key, prefix.encode("ascii") + body, hashlib.sha256).hexdigest()
+
+
 class WebhookAuth:
     """Verify a raw-body HMAC webhook signature and optionally deduplicate events."""
 
@@ -722,6 +741,8 @@ class WebhookAuth:
         signature_header: str = "x-webhook-signature",
         event_id_header: str | None = "x-webhook-id",
         timestamp_header: str | None = None,
+        sign_event_id: bool | None = None,
+        event_id_field: str = "id",
         tolerance_seconds: int = 300,
         deduplication_ttl: int = 7 * 24 * 60 * 60,
     ) -> None:
@@ -735,6 +756,17 @@ class WebhookAuth:
         self.signature_header = signature_header.lower()
         self.event_id_header = event_id_header.lower() if event_id_header else None
         self.timestamp_header = timestamp_header.lower() if timestamp_header else None
+        self.sign_event_id = (
+            bool(security_store is not None and self.event_id_header)
+            if sign_event_id is None else sign_event_id
+        )
+        if not isinstance(self.sign_event_id, bool) or not isinstance(event_id_field, str) or not event_id_field:
+            raise ValueError("Invalid webhook event ID configuration")
+        if self.sign_event_id and not self.event_id_header:
+            raise ValueError("Signed event IDs require an event ID header")
+        if self.sign_event_id and self.timestamp_header is None:
+            self.timestamp_header = "x-webhook-timestamp"
+        self.event_id_field = event_id_field
         self.tolerance_seconds = tolerance_seconds
         self.deduplication_ttl = deduplication_ttl
 
@@ -744,9 +776,10 @@ class WebhookAuth:
         signature = supplied.removeprefix("sha256=").strip()
         body = await request.body()
         signed_content = body
+        timestamp = None
         if self.timestamp_header:
             timestamp = headers.get(self.timestamp_header, "")
-            if not timestamp.isascii():
+            if not timestamp.isascii() or not timestamp.isdigit() or len(timestamp) > 12:
                 raise HTTPException(401, "Invalid webhook timestamp")
             try:
                 event_time = int(timestamp)
@@ -755,21 +788,57 @@ class WebhookAuth:
             if abs(time.time() - event_time) > self.tolerance_seconds:
                 raise HTTPException(401, "Webhook signature has expired")
             signed_content = timestamp.encode("ascii") + b"." + body
-        expected = _hmac.new(self.secret, signed_content, hashlib.sha256).hexdigest()
-        if not signature or not _hmac.compare_digest(signature, expected):
+        event_id = ""
+        if self.sign_event_id:
+            event_id = headers.get(self.event_id_header, "")
+            if not _WEBHOOK_ID.fullmatch(event_id):
+                raise HTTPException(401, "Invalid webhook event ID")
+            expected = webhook_signature(self.secret, body, event_id=event_id, timestamp=timestamp)
+        else:
+            expected = _hmac.new(self.secret, signed_content, hashlib.sha256).hexdigest()
+        if not re.fullmatch(r"[0-9a-f]{64}", signature) or not _hmac.compare_digest(signature, expected):
             raise HTTPException(401, "Invalid webhook signature")
 
-        event_id = headers.get(self.event_id_header, "") if self.event_id_header else ""
-        if self.security_store is not None and self.event_id_header:
+        if not self.sign_event_id:
+            # Provider protocols often sign the body alone. Only trust the ID
+            # inside those verified bytes when deduplicating.
+            try:
+                data = json.loads(body)
+                value = data.get(self.event_id_field) if isinstance(data, dict) else None
+                if isinstance(value, (str, int)) and not isinstance(value, bool) and 0 < len(str(value)) <= 256:
+                    event_id = str(value)
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if self.security_store is not None:
             if not event_id:
                 raise HTTPException(400, "Webhook event ID required")
-            duplicate = await self.security_store.claim(
-                f"webhook:{self.provider}:{event_id}", self.deduplication_ttl
-            )
-            if duplicate:
-                # Acknowledge retries so providers stop redelivering an event
-                # that this application has already accepted.
+            key = f"webhook:{self.provider}:{event_id}:done"
+            store = self.security_store
+            state = await store.get(key)
+            if state in ("1", 1):
                 raise HTTPException(200, "Webhook event already received")
+            owner = "processing:" + secrets.token_urlsafe(32)
+            lease_seconds = min(300, self.deduplication_ttl)
+            if not await store.acquire_lease(key, owner, lease_seconds):
+                state = await store.get(key)
+                if state in ("1", 1):
+                    raise HTTPException(200, "Webhook event already received")
+                raise HTTPException(409, "Webhook event is being processed",
+                                    headers={"Retry-After": str(lease_seconds)})
+
+            async def renew():
+                while True:
+                    await asyncio.sleep(lease_seconds / 3)
+                    try:
+                        if not await store.update_lease(key, owner, owner, lease_seconds):
+                            return
+                    except Exception:
+                        return
+
+            renewal = asyncio.create_task(renew())
+            request.scope.setdefault("lenapi.webhook_claims", []).append(
+                (store, key, owner, renewal, self.deduplication_ttl)
+            )
         return {"auth_method": "webhook", "event_id": event_id}
 
 
@@ -1052,6 +1121,6 @@ __all__ = [
     "hash_password", "verify_password", "make_password", "check_password",
     "make_api_key", "hash_api_key", "hmac_request_signature",
     "session_auth", "opaque_bearer_auth", "hmac_auth", "oidc_auth",
-    "webhook_auth", "create_authenticator", *sorted(_AUTHENTICATION_EXPORTS),
+    "webhook_auth", "webhook_signature", "create_authenticator", *sorted(_AUTHENTICATION_EXPORTS),
     *sorted(_SOCIAL_AUTH_EXPORTS),
 ]

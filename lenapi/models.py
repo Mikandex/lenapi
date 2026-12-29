@@ -17,6 +17,7 @@ from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy import cast
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, MappedColumn, Mapper, backref, declared_attr, mapped_column, object_session, relationship, selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.sql.elements import False_, True_
 from sqlalchemy import event
 
@@ -211,15 +212,15 @@ class _ResultList(list):
         """Alias for page_count, provided for clarity in API responses."""
         return self.page_count
 
-    def special(self, foreign_key_name: str):
+    def special(self, foreign_key_name: str | None = None):
         """Resolve one FK/one-to-one relation for each row with a batched lookup."""
         return _load_special(self, foreign_key_name)
 
-    def many(self, relation_name: str):
+    def many(self, relation_name: str | None = None):
         """Eager-load a many-to-many collection for these rows."""
         return _load_collection(self, relation_name, kind="many")
 
-    def batch(self, relation_name: str):
+    def batch(self, relation_name: str | None = None):
         """Eager-load a one-to-many collection for these rows."""
         return _load_collection(self, relation_name, kind="batch")
 
@@ -251,13 +252,13 @@ class _QueryResults(_ResultList):
 class _AsyncQueryResults(_ResultList):
     """Async query results; deletion must go through the async queryset."""
 
-    async def aspecial(self, foreign_key_name: str, *, session=None):
+    async def aspecial(self, foreign_key_name: str | None = None, *, session=None):
         return await _aload_special(self, foreign_key_name, session=session)
 
-    async def amany(self, relation_name: str, *, session=None):
+    async def amany(self, relation_name: str | None = None, *, session=None):
         return await _aload_collection(self, relation_name, kind="many", session=session)
 
-    async def abatch(self, relation_name: str, *, session=None):
+    async def abatch(self, relation_name: str | None = None, *, session=None):
         return await _aload_collection(self, relation_name, kind="batch", session=session)
 
 
@@ -284,15 +285,15 @@ class _QuerySet:
         if isinstance(self._offset, bool) or not isinstance(self._offset, int) or self._offset < 0:
             raise HTTPException(422, "offset must be a non-negative integer")
 
-    def special(self, relation_name: str):
+    def special(self, relation_name: str | None = None):
         """Defer batched FK/one-to-one loading until this query is executed."""
         return _RelatedQuery(self, relation_name, "special")
 
-    def many(self, relation_name: str):
+    def many(self, relation_name: str | None = None):
         """Defer eager loading of a many-to-many collection until execution."""
         return _RelatedQuery(self, relation_name, "many")
 
-    def batch(self, relation_name: str):
+    def batch(self, relation_name: str | None = None):
         """Defer eager loading of a one-to-many collection until execution."""
         return _RelatedQuery(self, relation_name, "batch")
 
@@ -474,6 +475,34 @@ class _QuerySet:
         row = result.mappings().first()
         return None if row is None else dict(row)
 
+    def _last_query(self, total=None):
+        """Build a single-row query for the end of this result set."""
+        query = self._clone_with_filters({})
+        ordering = list(self.ordering)
+        ordered_fields = {field for field, _ in ordering}
+        ordering.extend(
+            (column.key, False) for column in self.model.__table__.primary_key
+            if column.key not in ordered_fields
+        )
+        if total is None:
+            query.ordering = [(field, not descending) for field, descending in ordering]
+            query._offset = 0
+        else:
+            available = max(0, total - self._offset)
+            size = available if self._limit is None else min(available, self._limit)
+            if not size:
+                return None
+            query.ordering = ordering
+            query._offset = self._offset + size - 1
+        query._limit = 1
+        return query
+
+    def last(self):
+        """Return the last matching row, or None. Default order is primary key."""
+        total = self.count() if self._limit is not None or self._offset else None
+        query = self._last_query(total)
+        return None if query is None else query.first()
+
     def exists(self) -> bool:
         """Return whether this query matches at least one row."""
         return self.first() is not None
@@ -584,14 +613,24 @@ class _AsyncQuerySet(_QuerySet):
             limit=self._limit, offset=self._offset, **(self.filters | filters),
         )
 
-    def special(self, relation_name: str):
+    def special(self, relation_name: str | None = None):
         return _RelatedQuery(self, relation_name, "special")
 
-    def many(self, relation_name: str):
+    def many(self, relation_name: str | None = None):
         return _RelatedQuery(self, relation_name, "many")
 
-    def batch(self, relation_name: str):
+    def batch(self, relation_name: str | None = None):
         return _RelatedQuery(self, relation_name, "batch")
+
+    def amany(self, relation_name: str | None = None):
+        """Async query alias for many(); execute with await ...all()."""
+        return self.many(relation_name)
+
+    def abatch(self, relation_name: str | None = None):
+        return self.batch(relation_name)
+
+    def aspecial(self, relation_name: str | None = None):
+        return self.special(relation_name)
 
     async def all(self, *, limit=None, offset=None, session=None):
         if limit is not None:
@@ -625,6 +664,13 @@ class _AsyncQuerySet(_QuerySet):
             return result.scalars().first()
         row = result.mappings().first()
         return None if row is None else dict(row)
+
+    async def last(self, *, session=None):
+        """Async counterpart to last(), honoring ordering and pagination."""
+        active_session = session if session is not None else getattr(self, "default_session", None)
+        total = await self.count(session=active_session) if self._limit is not None or self._offset else None
+        query = self._last_query(total)
+        return None if query is None else await query.first(session=active_session)
 
     async def one_or_none(self, *, session=None):
         result = await _async_session(session).execute(self._statement())
@@ -701,7 +747,7 @@ class _AsyncSingleQuery(_AsyncQuerySet):
         active_session = self.default_session if session is None else session
         return await self._clone_with_filters(filters).one_or_none(session=active_session)
 
-    async def aspecial(self, foreign_key_name: str, *, session=None):
+    async def aspecial(self, foreign_key_name: str | None = None, *, session=None):
         instance = await self._resolve() if session is None else await super().one_or_none(session=session)
         if instance is None:
             return None
@@ -773,8 +819,9 @@ class _SingleQuery(_QuerySet):
         """Alias for delete(), preserving the shorter spelling."""
         return self.delete()
 
-    def special(self, foreign_key_name: str):
+    def special(self, foreign_key_name: str | None = None):
         """Resolve a foreign key by column or relation name on this single-row query."""
+        foreign_key_name = _relationship_name(self.model, foreign_key_name, "special")
         instance = self.one_or_none()
         if instance is None:
             return None
@@ -855,13 +902,13 @@ class _RelatedQuery:
     """Query wrapper that applies one explicit relationship loader after fetching rows."""
 
     def __init__(self, query, relation_name: str, kind: str):
-        if not isinstance(relation_name, str) or not relation_name.strip():
-            raise ValueError("Relationship name must be a non-empty string")
         self.query = query
-        self.relation_name = relation_name.strip()
+        self.relation_name = _relationship_name(query.model, relation_name, kind)
         self.kind = kind
 
     def all(self, **kwargs):
+        if isinstance(self.query, _AsyncSingleQuery) and "session" not in kwargs:
+            kwargs["session"] = self.query.default_session
         result = self.query.all(**kwargs)
         if isinstance(self.query, _AsyncQuerySet):
             async def load_async():
@@ -876,8 +923,47 @@ class _RelatedQuery:
             return _load_special(result, self.relation_name)
         return _load_collection(result, self.relation_name, kind=self.kind)
 
+    def __await__(self):
+        """Await an async relationship query; single lookups return the relation."""
+        async def resolve():
+            if not isinstance(self.query, _AsyncQuerySet):
+                raise TypeError("Only async relationship queries can be awaited")
+            if not isinstance(self.query, _AsyncSingleQuery):
+                return await self.all()
+            session = self.query.default_session
+            instance = await self.query._resolve()
+            if instance is None:
+                return None
+            if self.kind == "special":
+                return await instance.aspecial(self.relation_name, session=session)
+            if self.kind == "many":
+                return await instance.amany(self.relation_name, session=session)
+            return await instance.abatch(self.relation_name, session=session)
+        return resolve().__await__()
+
+
+def _relationship_name(model, name, kind):
+    if name is not None:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Relationship name must be a non-empty string")
+        return name.strip()
+    if kind == "special":
+        names = [column.key for column in model.__table__.columns if column.foreign_keys]
+    else:
+        names = [
+            prop.key for prop in inspect(model).relationships
+            if prop.uselist and ((prop.secondary is not None) if kind == "many" else (prop.secondary is None))
+        ]
+    if len(names) != 1:
+        raise ValueError(
+            f"{model.__name__} has {len(names)} matching {kind} relationships; "
+            f"specify the relationship name explicitly"
+        )
+    return names[0]
+
 
 def _foreign_key_column(model, name):
+    name = _relationship_name(model, name, "special")
     column = model.__table__.columns.get(name)
     if column is None:
         column = next((
@@ -1011,6 +1097,25 @@ async def _aload_collection(rows, name, *, kind, session=None):
     return original_rows
 
 
+def _instance_collection_statement(instance, name, kind):
+    model = type(instance)
+    relationship_attr = _collection_property(model, name, kind)
+    identity = inspect(instance).identity
+    keys = inspect(model).primary_key
+    if identity is None or len(keys) != 1:
+        raise ValueError("Relationship loading requires a persisted model with a single-column primary key")
+    return select(model).where(keys[0] == identity[0]).options(selectinload(relationship_attr))
+
+
+def _instance_collection_value(instance, loaded, name):
+    if loaded is None:
+        raise LookupError("Model record no longer exists")
+    value = getattr(loaded, name)
+    if loaded is not instance:
+        set_committed_value(instance, name, value)
+    return value
+
+
 class _TableQuery(_QuerySet):
     """Full-table query whose delete operation drops the model table."""
 
@@ -1137,6 +1242,58 @@ class Model(DeclarativeBase):
     aget = _AsyncModelManagerDescriptor()
     adelete = _AsyncDeleteDescriptor()
 
+    def special(self, foreign_key_name: str | None = None):
+        """Return the related object for a foreign key or one-to-one field."""
+        column = _foreign_key_column(type(self), foreign_key_name)
+        rows = _load_special(_ResultList(type(self), [self]), foreign_key_name)
+        related = getattr(rows[0], column.key)
+        self._cache_special_relation(column, related)
+        return related
+
+    async def aspecial(self, foreign_key_name: str | None = None, *, session=None):
+        """Async counterpart of special()."""
+        column = _foreign_key_column(type(self), foreign_key_name)
+        rows = await _aload_special(_AsyncQueryResults(type(self), [self]), foreign_key_name, session=session)
+        related = getattr(rows[0], column.key)
+        self._cache_special_relation(column, related)
+        return related
+
+    def _cache_special_relation(self, column, related):
+        name = column.info.get("lenapi_relation_name")
+        if not name and column.key.endswith("_id"):
+            name = column.key[:-3]
+        if name:
+            cache = self.__dict__.setdefault("_lenapi_resolved_relations", {})
+            cache[name] = (column.key, getattr(self, column.key), related)
+
+    def many(self, relation_name: str | None = None):
+        """Return this instance's many-to-many collection."""
+        relation_name = _relationship_name(type(self), relation_name, "many")
+        statement = _instance_collection_statement(self, relation_name, "many")
+        loaded = (object_session(self) or _session()).scalars(statement).one_or_none()
+        return _instance_collection_value(self, loaded, relation_name)
+
+    async def amany(self, relation_name: str | None = None, *, session=None):
+        """Async counterpart of many()."""
+        relation_name = _relationship_name(type(self), relation_name, "many")
+        statement = _instance_collection_statement(self, relation_name, "many")
+        loaded = (await _async_session(session).execute(statement)).scalars().one_or_none()
+        return _instance_collection_value(self, loaded, relation_name)
+
+    def batch(self, relation_name: str | None = None):
+        """Return this instance's one-to-many collection."""
+        relation_name = _relationship_name(type(self), relation_name, "batch")
+        statement = _instance_collection_statement(self, relation_name, "batch")
+        loaded = (object_session(self) or _session()).scalars(statement).one_or_none()
+        return _instance_collection_value(self, loaded, relation_name)
+
+    async def abatch(self, relation_name: str | None = None, *, session=None):
+        """Async counterpart of batch()."""
+        relation_name = _relationship_name(type(self), relation_name, "batch")
+        statement = _instance_collection_statement(self, relation_name, "batch")
+        loaded = (await _async_session(session).execute(statement)).scalars().one_or_none()
+        return _instance_collection_value(self, loaded, relation_name)
+
     def __getattr__(self, name):
         """Resolve a related model via a named relation or conventional ``<name>_id`` field.
 
@@ -1144,6 +1301,11 @@ class Model(DeclarativeBase):
         ``instance.tag.name`` while preserving ``instance.tag_id`` as the raw
         foreign-key value.
         """
+        cached = self.__dict__.get("_lenapi_resolved_relations", {}).get(name)
+        if cached is not None:
+            field, value, related = cached
+            if getattr(self, field) == value:
+                return related
         table = object.__getattribute__(self, "__table__")
         foreign_key_column = next(
             (
@@ -1263,6 +1425,16 @@ class Model(DeclarativeBase):
     async def acount(cls, *, session=None) -> int:
         """Async count of all records in this model's table."""
         return await _AsyncQuerySet(cls).count(session=session)
+
+    @classmethod
+    def get_or_none(cls, **filters):
+        """Return the sole matching row, or None if no row matches."""
+        return cls.get(**filters).get()
+
+    @classmethod
+    async def aget_or_none(cls, *, session=None, **filters):
+        """Async counterpart of get_or_none()."""
+        return await cls.aget(session=session, **filters)
 
     @classmethod
     def get_or_404(cls, **filters):

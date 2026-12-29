@@ -14,6 +14,7 @@ from .concurrency import call_sync_or_async
 from .request import Request
 from .response import HTTPException
 from .ttl_store import BoundedTTLDict
+from .storage_config import MEMORY_MAX_ENTRIES
 
 
 class WebSocketDisconnect(Exception):
@@ -679,7 +680,7 @@ class Cache:
     """JSON-value cache with memory, database, and optional Redis backends."""
 
     def __init__(self, backend: str = "memory", *, engine=None, redis_url: str | None = None,
-                 prefix: str = "cache:", max_entries: int = 100_000) -> None:
+                 prefix: str = "cache:", max_entries: int = MEMORY_MAX_ENTRIES) -> None:
         self.backend = backend.lower()
         self.prefix = prefix
         self._values = BoundedTTLDict(max_entries)
@@ -765,6 +766,33 @@ class Cache:
                 return max(1, math.ceil(entry[0] - now)) if entry[0] else 1
             self._values[full_key] = (now + ttl, "1")
             return 0
+
+    async def acquire_lease(self, key, owner, ttl):
+        full_key = self.prefix + str(key)
+        encoded = json.dumps(owner, separators=(",", ":"))
+        if self._store is not None:
+            return await self._store.acquire_lease(full_key, encoded, ttl)
+        with self._lock:
+            if self._values.get(full_key) is not None:
+                return False
+            self._values[full_key] = (time.monotonic() + ttl, encoded)
+            return True
+
+    async def update_lease(self, key, owner, value, ttl=0):
+        full_key = self.prefix + str(key)
+        encoded_owner = json.dumps(owner, separators=(",", ":"))
+        encoded_value = None if value is None else json.dumps(value, separators=(",", ":"))
+        if self._store is not None:
+            return await self._store.update_lease(full_key, encoded_owner, encoded_value, ttl)
+        with self._lock:
+            entry = self._values.get(full_key)
+            if entry is None or entry[1] != encoded_owner:
+                return False
+            if value is None:
+                self._values.pop(full_key, None)
+            else:
+                self._values[full_key] = (time.monotonic() + ttl, encoded_value)
+            return True
 
     async def delete(self, key: str) -> None:
         """Delete a cached key if it exists."""

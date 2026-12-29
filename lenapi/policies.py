@@ -743,6 +743,10 @@ class BrotliMiddleware(HTTPPolicy):
             nonlocal start, size, streaming
             if message["type"] == "http.response.start":
                 start = message
+                headers = {k.lower(): v for k, v in message.get("headers", [])}
+                if headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower() == b"text/event-stream":
+                    streaming = True
+                    await send(message)
                 return
             if message["type"] != "http.response.body" or streaming:
                 return await send(message)

@@ -69,6 +69,8 @@ class GZipMiddleware:
         content_type = headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower().decode(
             "latin-1"
         )
+        if content_type == "text/event-stream":
+            return False
         return (
             content_type.startswith("application/")
             and content_type.endswith(("+json", "+xml"))

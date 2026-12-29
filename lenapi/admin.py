@@ -20,6 +20,9 @@ from sqlalchemy.orm import object_session
 from .models import AdminUser, Model
 from .project import project_object_name
 from .response import JSONResponse, Response
+from .storage_config import ADMIN_LOGIN_MAX_ENTRIES
+from .ttl_store import BoundedTTLDict, MemoryStoreFull
+from .security_store import SecurityStoreUnavailable
 
 
 _SECRET_COLUMNS = {"password", "api_key", "key_digest", "secret", "client_secret", "token"}
@@ -187,7 +190,7 @@ class AdminConsole:
         self.path = "/" + path.strip("/")
         self.monitor = monitor
         self.cookie_secure = cookie_secure
-        self._login_attempts = {}
+        self._login_attempts = BoundedTTLDict(ADMIN_LOGIN_MAX_ENTRIES)
         self._login_attempts_lock = threading.Lock()
 
     def _models(self):
@@ -480,23 +483,39 @@ class AdminConsole:
                 return self._response(400, "Invalid login request")
             client_ip = req.client_ip or "unknown"
             now = time.monotonic()
-            with self._login_attempts_lock:
-                started, attempts = self._login_attempts.get(client_ip, (now, 0))
-                if now - started >= self.app.docs_login_window_seconds:
-                    started, attempts = now, 0
-                if attempts >= self.app.docs_login_max_attempts:
-                    retry_after = max(1, int(self.app.docs_login_window_seconds - (now - started)))
-                    return JSONResponse({"detail": "Too many login attempts. Try again later."},
-                                        status_code=429, headers={"retry-after": str(retry_after)})
-                self._login_attempts[client_ip] = (started, attempts + 1)
+            key = f"admin_login:{self.path}:{client_ip}"
+            try:
+                if self.app.security_store is not None:
+                    attempts, retry_after = await self.app.security_store.increment(
+                        key, self.app.docs_login_window_seconds
+                    )
+                else:
+                    with self._login_attempts_lock:
+                        expires, attempts = self._login_attempts.get(
+                            client_ip, (now + self.app.docs_login_window_seconds, 0)
+                        )
+                        attempts += 1
+                        self._login_attempts[client_ip] = (expires, attempts)
+                        retry_after = max(1, int(expires - now + 0.999))
+            except (MemoryStoreFull, SecurityStoreUnavailable):
+                return self._response(503, "Admin login storage unavailable")
+            if attempts > self.app.docs_login_max_attempts:
+                return JSONResponse({"detail": "Too many login attempts. Try again later."},
+                                    status_code=429, headers={"retry-after": str(retry_after)})
             try:
                 user = await self.app.docs_guard.authenticate(data.get("username", ""), data.get("password", ""))
             except (RuntimeError, ValueError):
                 return self._response(503, "Admin account database is unavailable")
             if user is None:
                 return self._response(401, "Invalid username or password")
-            with self._login_attempts_lock:
-                self._login_attempts.pop(client_ip, None)
+            if self.app.security_store is not None:
+                try:
+                    await self.app.security_store.delete(key)
+                except SecurityStoreUnavailable:
+                    return self._response(503, "Admin login storage unavailable")
+            else:
+                with self._login_attempts_lock:
+                    self._login_attempts.pop(client_ip, None)
             auth_header = "Basic " + base64.b64encode(
                 f"{data.get('username', '')}:{data.get('password', '')}".encode("utf-8")
             ).decode("ascii")

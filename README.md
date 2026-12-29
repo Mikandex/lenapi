@@ -891,9 +891,35 @@ authentication.
 
 ### Provider raw-body HMAC
 
-`webhook_auth()` verifies a signature over the exact request body. Configure
-header names to match the provider. If the provider sends stable event IDs,
-passing `app.security_store` enables deduplication across requests:
+`webhook_auth()` verifies the exact request bytes. With a security store and
+an event ID header, LenAPI signs the event ID by default. The message is
+`timestamp.event_id.body` when a timestamp header is configured, or
+`event_id.body` otherwise. The sender must use the same format.
+
+For a sender you control, sign and send the same bytes with
+`webhook_signature()`:
+
+```python
+import json
+import time
+import uuid
+import httpx
+from lenapi import webhook_signature
+import settings
+
+body = json.dumps({"event": "payment.completed"}, separators=(",", ":")).encode()
+event_id = uuid.uuid4().hex
+timestamp = str(int(time.time()))
+signature = webhook_signature(settings.WEBHOOK_SECRET, body, event_id=event_id, timestamp=timestamp)
+response = httpx.post(
+    "https://api.example.com/webhooks/billing",
+    content=body,
+    headers={"Content-Type": "application/json", "X-Webhook-ID": event_id,
+             "X-Webhook-Timestamp": timestamp, "X-Webhook-Signature": signature},
+)
+```
+
+Configure the receiver with the same headers:
 
 ```python
 from typing import Any
@@ -904,6 +930,7 @@ import settings
 provider_hook = webhook_auth(
     settings.WEBHOOK_SECRET,  # at least 32 bytes
     security_store=app.security_store,
+    sign_event_id=True,
     provider="billing",
     signature_header="x-webhook-signature",
     event_id_header="x-webhook-id",
@@ -920,10 +947,13 @@ async def receive_event(
     return {"received": True, "event_id": verified["event_id"]}
 ```
 
-When `timestamp_header` is configured, LenAPI verifies freshness and signs the
-timestamp together with the raw body. With `security_store` and an event ID
-header, duplicate event IDs are acknowledged with HTTP 200 without running the
-handler again. Database-backed security storage requires
+When `timestamp_header` is configured, LenAPI verifies freshness. Duplicate
+event IDs are acknowledged with HTTP 200 without running the handler again.
+For an external provider that signs the body or `timestamp.body`, set
+`sign_event_id=False` and `event_id_field="id"` when the provider includes
+the event ID in its signed JSON body. LenAPI then reads the ID from that body.
+Confirm the provider's signing format before configuring it.
+Database-backed security storage requires
 `python lenora.py migration`; Redis can be used for shared multi-worker state.
 
 ### Partner HMAC requests
@@ -2065,11 +2095,11 @@ async def upload_profile_image(student_id: int, image: UploadFile = File(...)):
 
 ## Webhooks and background work
 
-Webhook senders retry deliveries, so verify the provider signature and deduplicate with its event ID. `webhook_auth()` verifies an HMAC-SHA256 signature over the exact raw body. If a timestamp header is configured, it verifies freshness and signs `timestamp + b"." + body`. Give the dependency the shared security store to acknowledge duplicate event IDs with HTTP 200 without running the route handler again:
+Webhook senders retry deliveries. With a shared security store, LenAPI verifies the event ID and timestamp as part of the signature by default. The default signed bytes are `timestamp + b"." + event_id + b"." + body`. Send a Unix timestamp in `x-webhook-timestamp` and use `webhook_signature()` on senders you control. The timestamp must be within the configured tolerance. For providers that sign only the body or timestamp and body, configure `sign_event_id=False` and select the event ID field in the signed JSON. Body-only signatures cannot establish freshness; use provider-specific replay protections where available.
 
 ```python
 from typing import Any
-from lenapi import BackgroundTasks, Body, Depends
+from lenapi import Body, Depends
 from lenapi.security import webhook_auth
 
 webhook = webhook_auth(
@@ -2081,21 +2111,16 @@ webhook = webhook_auth(
     timestamp_header="x-webhook-timestamp",
 )
 
-def process_event(event_id, payload):
-    # Process the event; open a fresh database session here if needed.
-    ...
-
 @app.post("/webhooks/billing")
-async def billing_webhook(
-    payload: Any = Body(),
-    verified=Depends(webhook),
-    background_tasks: BackgroundTasks = None,
-):
-    background_tasks.add_task(process_event, verified["event_id"], payload)
+async def billing_webhook(payload: Any = Body(), verified=Depends(webhook)):
+    # Persist the event or enqueue it durably before acknowledging delivery.
+    await process_event(verified["event_id"], payload)
     return {"received": True}
 ```
 
-`BackgroundTasks.add_task(function, *args, **kwargs)` runs work after lenApi sends the response. Synchronous functions run in a worker thread; async functions are awaited. This built-in runner is in-process and best for short follow-up work. A process crash can lose queued work, so use a durable queue for jobs that must survive restarts. The webhook dependency claims an event ID for seven days by default; configure `deduplication_ttl` if the provider retries for a different period. If the security store is database-backed, run `python lenora.py migration` first.
+LenAPI reserves an event during processing and records completion after a successful 2xx handler response. Failed handlers release the reservation for retry. Concurrent deliveries receive HTTP 409 while processing is underway. Completed duplicates receive HTTP 200. The processing lease is renewed while the handler runs, with a maximum lease interval of 300 seconds. Completion and release require the current lease owner. If renewal fails and ownership expires, LenAPI returns 503 on completion. Use a database uniqueness constraint or transactional inbox for business operations that must remain idempotent across crashes or lease expiry. In this example `process_event` is your own durable processing function.
+
+`BackgroundTasks.add_task(function, *args, **kwargs)` runs work after lenApi sends the response. Synchronous functions run in a worker thread; async functions are awaited. This built-in runner is in-process and best for short follow-up work. A process crash can lose queued work, so use a durable queue for jobs that must survive restarts. Completed webhook IDs are retained for seven days by default; configure `deduplication_ttl` if the provider retries for a different period. If the security store is database-backed, run `python lenora.py migration` first.
 
 ## Databases
 
@@ -2668,6 +2693,9 @@ The model also provides common get/create/update/delete shortcuts. `defaults` co
 ```python
 student = Student.get_or_404(person_name="Ifeanyi")
 
+# Return the matching instance or None when it does not exist.
+optional_student = Student.get_or_none(person_name="Ada")
+
 student = Student.create_update(
     defaults={"course": "Python"},
     person_name="Ifeanyi",
@@ -2693,6 +2721,8 @@ Async routes can use the matching `a`-prefixed helpers with `await`:
 ```python
 student = await Student.aget_or_404(id=student_id)
 
+optional_student = await Student.aget_or_none(id=student_id)
+
 student = await Student.acreate_update(
     defaults={"course": "Python"},
     person_name="Ifeanyi",
@@ -2711,7 +2741,7 @@ student, created = await Student.aget_or_create(
 )
 ```
 
-The async helpers are `aget_or_404`, `acreate_update`, `aupdate_or_404`, `adelete_or_404`, and `aget_or_create`. Pass `session=...` when using an explicit `AsyncSession`; otherwise they use the active LenAPI request session. The `*_or_404` methods raise `HTTPException(404, ...)` when no row matches.
+The async helpers include `aget_or_none`, `aget_or_404`, `acreate_update`, `aupdate_or_404`, `adelete_or_404`, and `aget_or_create`. Pass `session=...` when using an explicit `AsyncSession`; otherwise they use the active LenAPI request session. The `*_or_404` methods raise `HTTPException(404, ...)` when no row matches. `get_or_none` and `aget_or_none` return `None` for a missing row and raise SQLAlchemy's `MultipleResultsFound` when multiple rows match. Use a unique lookup such as `id` or `email`.
 
 For a declared foreign-key column, `.special("field_name")` resolves its related model and exposes it under that same field name:
 
@@ -3238,7 +3268,53 @@ Run `python lenora.py email_smtp` to add missing settings. IMAP and POP are conf
 
 `EMAIL_FROM` is optional. Per-message `email_from` overrides it. `SAME_DOMAIN=True` requires the sender domain to match `EMAIL_USERNAME`. Use `ALLOW_EMAIL_DOMAINS` and `DISALLOWED_EMAIL_DOMAINS` for domain policy. Configure `EMAIL_ATTACHMENT_ROOTS` to permit local attachments. TLS verification is required.
 
-Configure the `EMAIL_MAX_MESSAGE_SIZE`, `EMAIL_MAX_BODY_SIZE`, `EMAIL_MAX_RECIPIENTS`, `EMAIL_MAX_CONCURRENT_SENDS`, `EMAIL_MAX_ATTACHMENT_SIZE`, `EMAIL_MAX_TOTAL_ATTACHMENT_SIZE`, `EMAIL_MAX_ATTACHMENTS` and `EMAIL_RATE_LIMIT` settings to change limits. Concurrency is process-local.
+### Sender overrides
+
+LenAPI selects the first nonempty value in this order
+
+1. `email_from` passed to `send_email()`
+2. `EMAIL_FROM` in `settings.py`
+3. `EMAIL_USERNAME` in `settings.py`
+
+```python
+await app.send_email(
+    email_from="vas@lenhub.cc",
+    to=email,
+    subject="Lenhub Verification",
+    message="Use the following code to verify your email.",
+    html_format=verification_email_html(otp),
+)
+```
+
+`email_from` sets the message `From` header and SMTP envelope sender. `EMAIL_USERNAME` is used for SMTP authentication. With `SAME_DOMAIN=False`, LenAPI skips the domain match against the username. The allow and deny domain lists still apply. Your SMTP provider may enforce its own sender permissions or rewrite the address. Check the delivered message's original headers to investigate that behavior.
+
+### Email configuration overrides
+
+SMTP connection and sender settings such as `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USERNAME`, `EMAIL_PASSWORD`, `EMAIL_FROM`, `EMAIL_USE_TLS`, `EMAIL_USE_SSL`, `EMAIL_TIMEOUT`, `SAME_DOMAIN`, `ALLOW_EMAIL_DOMAINS` and `DISALLOWED_EMAIL_DOMAINS` can be configured in `settings.py`. For these settings, the framework checks the settings module first and then the process environment if the setting is absent. The per-message `email_from` takes priority over the configured sender. The limits and queue settings below are controlled through the environment or `.env`.
+
+Email limits and queue controls have framework defaults. Override them in the project `.env` or process environment. Process environment variables take precedence. These values are no longer read from `settings.py`. Concurrency is process-local. Restart the application and workers after editing `.env`.
+
+```dotenv
+EMAIL_VERIFY_TLS=true
+EMAIL_MAX_MESSAGE_SIZE=36700160
+EMAIL_MAX_BODY_SIZE=1048576
+EMAIL_MAX_RECIPIENTS=50
+EMAIL_MAX_CONCURRENT_SENDS=5
+EMAIL_MAX_ATTACHMENT_SIZE=10485760
+EMAIL_MAX_TOTAL_ATTACHMENT_SIZE=26214400
+EMAIL_MAX_ATTACHMENTS=10
+EMAIL_RETAIN_SENT=false
+EMAIL_RETAIN_TIME=3600
+EMAIL_FAILED_RETENTION_SECONDS=3600
+EMAIL_MAX_RETRIES=1
+EMAIL_RETRY_DELAY_SECONDS=60
+EMAIL_RATE_LIMIT=100/minute
+EMAIL_ATTACHMENT_ROOTS=[]
+# EMAIL_QUEUE_KEY=your_fernet_key
+EMAIL_QUEUE_ALLOW_PLAINTEXT=false
+```
+
+TLS certificate verification must remain enabled. The attachment roots value is a JSON array of directory paths.
 
 Persistent queued payloads require `EMAIL_QUEUE_KEY` by default. Install `lenapi[email-security]` and generate a Fernet key with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Set the same key in the API and worker environments. `EMAIL_QUEUE_ALLOW_PLAINTEXT=True` explicitly permits plaintext storage. Drain encrypted jobs before rotating the key.
 
@@ -3260,3 +3336,142 @@ LenAPI appreciates the organizations supporting the project.
   <a href="https://www.litregreprediction.site/"><img src="assets/sponsors/litregre.png" alt="Litregre Prediction" height="76"></a>&nbsp;&nbsp;
   <a href="https://maekandex.com"><img src="assets/sponsors/maekandex.jpeg" alt="Maekandex" height="76"></a>
 </p>
+
+## Server-Sent Events
+
+LenAPI provides `EventSourceResponse`, `SSEEvent`, `EventComment`, and
+`StreamingResponse`. Use SSE for server-to-browser updates. Authenticate each
+route and derive its user filter or channel from the verified identity.
+
+```python
+from lenapi import EventSourceResponse, Router
+
+api = Router()
+
+@api.get("/notifications/database", auth=jwt)
+async def notifications(auth):
+    return EventSourceResponse.from_model(
+        UserNotifications,
+        transport="database",
+        filters={"user_id": auth.id},
+        fields={"id": "id", "title": "headers", "message": "body", "is_read": "is_read"},
+        event="notification",
+        interval=5,
+        batch_size=100,
+        cursor_field="id",
+    )
+```
+
+The application needs an AsyncDatabase. Each poll opens and closes a session.
+The initial stream returns matching rows in cursor order. Last-Event-ID resumes
+after the supplied cursor. Use a unique increasing cursor and index it together
+with the user column.
+
+For Redis, install `lenapi[redis]` and configure REDIS_URL in settings.py.
+The app uses this URL for its event hub.
+
+```python
+@api.get("/notifications/live", auth=jwt)
+async def live(auth):
+    return EventSourceResponse(
+        transport="redis", channel=f"notifications:{auth.id}",
+        event="notification", heartbeat_seconds=15, retry_ms=3000,
+    )
+
+# After the notification transaction commits:
+await app.events.publish(
+    channel=f"notifications:{user_id}", event="notification",
+    id=str(notification.id), data={"id": notification.id, "message": notification.body},
+)
+```
+
+Protected streams using route-level `auth=` recheck authentication and configured token revocation middleware every 15 seconds by default. Authentication provided only through an endpoint dependency cannot be automatically rechecked. Streams end after 300 seconds by default and reconnect through the client. Set `max_stream_seconds`, `auth_check_seconds`, and `max_streams` on the response to adjust these limits. The default limit is 100 active streams per application process. Use shared infrastructure limits for multiple workers.
+
+Redis model streams require a valid event ID matching the model cursor. LenAPI loads each live row using the configured filters and fields before sending it. Publish after the transaction commits. Generic Redis streams rely on the application to authorize the channel and validate publisher access.
+
+For Redis streams with SQL history, use `from_model` with
+`transport="redis", channel=..., replay=True`. Publish the same cursor as the
+event ID. Redis Pub/Sub is transient. Replay queries rows after Last-Event-ID
+while the subscription is open. A cursor must reflect delivery order for
+reliable replay. Concurrent commits out of ID order can require a durable
+outbox or stream for guaranteed delivery.
+
+```python
+async with app.events.subscribe(channel=f"notifications:{user_id}") as sub:
+    async for event in sub:
+        print(event.event, event.data)
+
+sub = await app.events.subscribe(
+    channel=f"notifications:{user_id}", event_start=False,
+)
+try:
+    await sub.start()
+    await sub.stop()
+    await sub.start()
+finally:
+    await sub.unsubscribe()
+```
+
+SSE closes owned sessions and Redis subscriptions on disconnect. The optional
+`cleanup` flag on a response controls closing a caller-provided iterator.
+Framework-owned resources always close. Stream cleanup preserves database
+records. `event_start=False` leaves a response paused until its `start()`
+method is called. Redis subscriptions can also be started and stopped directly.
+
+```python
+from lenapi import SSEEvent, StreamingResponse
+
+async def events():
+    yield SSEEvent(event="notification", id="1", data={"message": "Hello"})
+
+@api.get("/events")
+async def stream():
+    return EventSourceResponse(events())
+
+async def chunks():
+    yield "Hello\n"
+
+@api.get("/text")
+async def text_stream():
+    return StreamingResponse(chunks(), media_type="text/plain")
+```
+
+Browser EventSource can use cookies and reconnects automatically. For bearer
+authentication use fetch with an Authorization header and read the stream.
+
+```javascript
+const source = new EventSource("/api/notifications/live", {withCredentials: true});
+source.addEventListener("notification", (event) => console.log(JSON.parse(event.data)));
+// On logout: source.close();
+```
+
+
+## Response examples by status
+
+Pass a dictionary as a response example to display it in Swagger. Return the
+actual status and body from the endpoint.
+
+~~~python
+@api.get(
+    "/users/{user_id}",
+    responses={
+        200: {"message": "Successful"},
+        404: {"message": "User not found"},
+        403: {"message": "Access denied"},
+    },
+)
+async def get_user(user_id: int):
+    user = await User.aget_or_none(id=user_id)
+    if user is None:
+        return 404, {"message": "User not found"}
+    return 200, {"message": "Successful"}
+~~~
+
+LenAPI includes each example and its inferred JSON shape in OpenAPI.
+Dictionary examples check that the returned value is an object. Use a
+Pydantic model for a response when you need field validation. Both forms can
+appear in the same responses mapping.
+
+## Local documentation assets
+
+Swagger UI 5.36.0 and ReDoc 2.5.4 are bundled with LenAPI and served from the application under `/_lenapi/docs-assets/`. Existing documentation routes continue to work offline. Asset licenses and checksums are included in the package. Run `python scripts/verify_docs_assets.py` in the source checkout to verify the release manifest.

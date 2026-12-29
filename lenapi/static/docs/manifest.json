@@ -1,0 +1,17 @@
+{
+  "swagger-ui-bundle.js": {
+    "package": "swagger-ui-dist",
+    "version": "5.36.0",
+    "sha256": "b164c5a22535e40dae08c00271674a67e437ec195098c55fcedf8ffac7ac3c88"
+  },
+  "swagger-ui.css": {
+    "package": "swagger-ui-dist",
+    "version": "5.36.0",
+    "sha256": "7eb9f5a125e4bc9b3f0b71869b66d1a3d7c501f972f53d44ef91c2ae6c5bda5e"
+  },
+  "redoc.standalone.js": {
+    "package": "redoc",
+    "version": "2.5.4",
+    "sha256": "dcaf76612bc4a3fbcc923a8966dee2f6146a5f32e5ce1b6f02dd60cbbf89500b"
+  }
+}
