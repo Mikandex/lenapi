@@ -28,6 +28,7 @@ DEFAULT_APP = "main:app"
 
 PROJECT_FILES = {
     "__init__.py": "",
+    "requirements.txt": "lenapi[captcha]\n",
     ".gitignore": "__pycache__/\n.pytest_cache/\n*.py[cod]\n.env\nlenapi.db\nmedia/\nprivate_media/\n.venv/\nbuild/\ndist/\n*.egg-info/\n",
     "settings.py": '''"""Project settings for lenApp."""
 
@@ -122,9 +123,12 @@ TOKEN = {
     "main.py": '''"""Application routes."""
 
 from lenapi import LENAPI, JSONResponse, Request
+from lenapi.captcha import Captcha
 from pydantic import BaseModel
 
 app = LENAPI()
+captcha = Captcha(app=app)
+app.include_router(captcha.router(prefix="/captcha"))
 
 
 class HealthResponse(BaseModel):

@@ -64,8 +64,9 @@ class DocsGuard:
         return project_object_name(name, namespace=self.project_namespace)
 
     @staticmethod
-    def _session_hash(session_id: str) -> str:
-        return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+    def _session_hash(session_id: str, purpose: str = "docs") -> str:
+        value = session_id if purpose == "docs" else f"{purpose}:{session_id}"
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _validate_admin(username: str, email: str, password: str) -> tuple[str, str, str]:
@@ -197,12 +198,16 @@ class DocsGuard:
                 raise
             raise RuntimeError("admin authentication database is unavailable") from exc
 
-    def _create_session(self, admin_id: str) -> str:
+    def _create_session(self, admin_id: str, lifetime_seconds: int | None = None,
+                        purpose: str = "docs") -> str:
+        lifetime = self.session_lifetime_seconds if lifetime_seconds is None else lifetime_seconds
+        if isinstance(lifetime, bool) or not isinstance(lifetime, int) or lifetime < 1:
+            raise ValueError("Session lifetime must be a positive integer")
         self._require_initialized()
         session_id = secrets.token_urlsafe(32)
-        digest = self._session_hash(session_id)
+        digest = self._session_hash(session_id, purpose)
         now = time.time()
-        expires_at = now + self.session_lifetime_seconds
+        expires_at = now + lifetime
         if self.mongodb is not None:
             sessions = self.mongodb.collection(self._object_name("lenapi_admin_sessions"))
             sessions.delete_many({"expires_at": {"$lte": now}})
@@ -223,15 +228,16 @@ class DocsGuard:
                 ))
         return session_id
 
-    async def create_session(self, admin_id: str) -> str:
+    async def create_session(self, admin_id: str, *, lifetime_seconds: int | None = None,
+                             purpose: str = "docs") -> str:
         try:
-            return await asyncio.to_thread(self._create_session, admin_id)
+            return await asyncio.to_thread(self._create_session, admin_id, lifetime_seconds, purpose)
         except Exception as exc:
             raise RuntimeError("could not create admin session in the configured database") from exc
 
-    def _resolve_session(self, session_id: str):
+    def _resolve_session(self, session_id: str, purpose: str = "docs"):
         self._require_initialized()
-        digest = self._session_hash(session_id)
+        digest = self._session_hash(session_id, purpose)
         now = time.time()
         if self.mongodb is not None:
             sessions = self.mongodb.collection(self._object_name("lenapi_admin_sessions"))
@@ -262,16 +268,16 @@ class DocsGuard:
                 return None
             return {"id": str(row.id), "username": row.username}
 
-    async def resolve_session(self, session_id: str | None):
+    async def resolve_session(self, session_id: str | None, *, purpose: str = "docs"):
         if not session_id:
             return None
         try:
-            return await asyncio.to_thread(self._resolve_session, session_id)
+            return await asyncio.to_thread(self._resolve_session, session_id, purpose)
         except Exception as exc:
             raise RuntimeError("admin session database is unavailable") from exc
 
-    def _delete_session(self, session_id: str) -> None:
-        digest = self._session_hash(session_id)
+    def _delete_session(self, session_id: str, purpose: str = "docs") -> None:
+        digest = self._session_hash(session_id, purpose)
         if self.mongodb is not None:
             self.mongodb.collection(self._object_name("lenapi_admin_sessions")).delete_one({"_id": digest})
         else:
@@ -280,9 +286,9 @@ class DocsGuard:
                     ADMIN_SESSION_TABLE.c.session_hash == digest
                 ))
 
-    async def delete_session(self, session_id: str | None) -> None:
+    async def delete_session(self, session_id: str | None, *, purpose: str = "docs") -> None:
         if session_id:
             try:
-                await asyncio.to_thread(self._delete_session, session_id)
+                await asyncio.to_thread(self._delete_session, session_id, purpose)
             except Exception as exc:
                 raise RuntimeError("could not delete admin session from the configured database") from exc

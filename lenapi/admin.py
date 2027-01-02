@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import hashlib
+import hmac
 import html
 import json
+import re
+import secrets
+from urllib.parse import urlsplit
 from pathlib import Path
 import sys
 import threading
@@ -26,6 +30,16 @@ from .security_store import SecurityStoreUnavailable
 
 
 _SECRET_COLUMNS = {"password", "api_key", "key_digest", "secret", "client_secret", "token"}
+
+
+def _sensitive_field(name):
+    """Exclude common credential fields even when a model explicitly lists them."""
+    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+    compact = normalized.replace("_", "")
+    return normalized in _SECRET_COLUMNS or any(
+        term in compact for term in ("password", "passwd", "secret", "token", "credential",
+                                     "salt", "hash", "digest", "apikey")
+    )
 
 
 class AdminRegistry:
@@ -63,7 +77,7 @@ class AdminRegistry:
             raise ValueError(
                 f"Unknown field(s) for {model.__name__}: {', '.join(sorted(unknown))}"
             )
-        selected = None if fields is None else tuple(dict.fromkeys(fields))
+        selected = tuple(dict.fromkeys(fields or ()))
         excluded = frozenset(exclude)
         readonly_fields = frozenset(readonly)
         if selected is not None and not readonly_fields.issubset(selected):
@@ -139,12 +153,12 @@ def _admin_html(title: str, *, login: bool = True, monitor: bool = False) -> str
 <main><aside><h2>Models</h2><nav id="models"></nav>{monitor_button}{admin_button}</aside>
 <section class="workspace" id="model-workspace"><h1 id="heading">Choose a model</h1><p id="notice"></p><div id="actions"></div><div id="table"></div></section>
 <section class="workspace monitor-workspace" id="monitor-workspace" hidden><div class="section-heading"><div><h1>Resource monitor</h1><p>Live process and system resource usage.</p></div><span id="monitor-updated">Waiting for metrics…</span></div><div class="metric-cards"><article class="metric-card"><span>CPU</span><strong id="cpu-value">—</strong><canvas id="cpu-chart" aria-label="CPU usage history"></canvas></article><article class="metric-card"><span>RAM · process</span><strong id="ram-process-value">—</strong><small id="ram-system-value">System RAM —</small><canvas id="ram-chart" aria-label="Process memory history"></canvas></article><article class="metric-card process-card"><span>Process</span><strong id="process-value">—</strong><small id="process-name">—</small></article></div><p id="monitor-error" role="status"></p></section>
-<section class="workspace" id="admin-workspace" hidden><div class="section-heading"><div><h1>Manage administrators</h1><p>Review administrator accounts, roles, and per-model access.</p></div><button type="button" id="back-to-models">Back to models</button></div><p id="admin-notice" role="status"></p><div id="admin-table"></div><div class="admin-forms"><form id="admin-create-form"><h2>Create administrator</h2><label>Username<input name="username" autocomplete="off" required></label><label>Email<input name="email" type="email" required></label><label>Temporary password<input name="password" type="password" minlength="8" required></label><label>Role<select name="is_superuser"><option value="false">Admin</option><option value="true">Superadmin</option></select></label><fieldset class="permission-matrix"><legend>Model permissions</legend><div id="create-permission-matrix"></div></fieldset><button type="submit">Create administrator</button></form><form id="admin-permissions-form"><h2>Edit administrator</h2><label>Administrator<select name="admin_id" id="managed-admin" required><option value="">Choose an administrator</option></select></label><label>Role<select name="is_superuser" id="managed-role"><option value="false">Admin</option><option value="true">Superadmin</option></select></label><fieldset class="permission-matrix"><legend>Model permissions</legend><div id="edit-permission-matrix"></div></fieldset><button type="submit">Save administrator</button></form></div></section></main>
-<dialog id="editor"><form id="record-form"><h2 id="edit-title">Edit record</h2><div id="record-fields"></div><p id="record-error" role="alert"></p><div class="buttons"><button type="button" id="cancel-editor">Cancel</button><button type="submit" id="save">Save</button></div></form></dialog>
+<section class="workspace" id="admin-workspace" hidden><div class="section-heading"><div><h1>Manage administrators</h1><p>Review administrator accounts, roles, and per-model access.</p></div><button type="button" id="back-to-models">Back to models</button></div><p id="admin-notice" role="status"></p><div id="admin-table"></div><div class="admin-forms"><form method="post" id="admin-create-form"><h2>Create administrator</h2><label>Username<input name="username" autocomplete="off" required></label><label>Email<input name="email" type="email" required></label><label>Temporary password<input name="password" type="password" minlength="8" required></label><label>Role<select name="is_superuser"><option value="false">Admin</option><option value="true">Superadmin</option></select></label><fieldset class="permission-matrix"><legend>Model permissions</legend><div id="create-permission-matrix"></div></fieldset><button type="submit">Create administrator</button></form><form method="post" id="admin-permissions-form"><h2>Edit administrator</h2><label>Administrator<select name="admin_id" id="managed-admin" required><option value="">Choose an administrator</option></select></label><label>Role<select name="is_superuser" id="managed-role"><option value="false">Admin</option><option value="true">Superadmin</option></select></label><fieldset class="permission-matrix"><legend>Model permissions</legend><div id="edit-permission-matrix"></div></fieldset><button type="submit">Save administrator</button></form></div></section></main>
+<dialog id="editor"><form method="post" id="record-form"><h2 id="edit-title">Edit record</h2><div id="record-fields"></div><p id="record-error" role="alert"></p><div class="buttons"><button type="button" id="cancel-editor">Cancel</button><button type="submit" id="save">Save</button></div></form></dialog>
  </div>'''
     if login:
         content = f'''<section class="card"><div class="brand">L</div><h1>Admin sign in</h1><p>Sign in to manage application models.</p>
-<form id="login"><label>Username<input name="username" autocomplete="username" required></label>
+<form method="post" id="login"><label>Username<input name="username" autocomplete="username" required></label>
 <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
 <button>Sign in</button><div id="error" role="alert"></div></form><small>If no admin exists, run <code>python lenora.py admin</code>.</small></section>'''
         content += dashboard
@@ -153,8 +167,8 @@ def _admin_html(title: str, *, login: bool = True, monitor: bool = False) -> str
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin · {safe_title}</title><style>
 *{{box-sizing:border-box}}body{{margin:0;background:#f3f6fb;color:#172033;font:14px Inter,system-ui,sans-serif}}header{{height:64px;background:#101b31;color:white;display:flex;align-items:center;justify-content:space-between;padding:0 24px}}header div{{display:flex;gap:18px;align-items:center}}header span,small{{color:#9aa8bd}}button{{border:0;border-radius:8px;background:#2563eb;color:white;padding:10px 14px;font:inherit;cursor:pointer}}button:hover{{background:#1d4ed8}}button:disabled{{opacity:.78;cursor:wait}}header button{{background:#263753}}.button-spinner{{display:inline-block;width:14px;height:14px;margin-right:8px;vertical-align:-2px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:button-spin .7s linear infinite}}@keyframes button-spin{{to{{transform:rotate(360deg)}}}}main{{display:grid;grid-template-columns:250px minmax(0,1fr);min-height:calc(100vh - 64px)}}aside{{padding:22px 16px;background:white;border-right:1px solid #e1e7f0}}aside h2{{font-size:12px;text-transform:uppercase;letter-spacing:.09em;color:#718096;margin:18px 8px 10px}}nav button,aside>button{{display:block;width:100%;text-align:left;margin:4px 0;background:transparent;color:#34415a}}nav button:hover,nav button.active,aside>button:hover{{background:#eaf1ff;color:#1744a5}}.workspace{{padding:30px;overflow:auto}}h1{{margin:0 0 20px;font-size:25px}}#actions{{display:flex;gap:10px;margin-bottom:14px}}table{{width:100%;border-collapse:collapse;background:white;border-radius:12px;overflow:hidden}}th,td{{text-align:left;padding:12px;border-bottom:1px solid #e8edf4;max-width:320px;overflow-wrap:anywhere}}th{{background:#f8fafc;color:#536178}}td button{{margin:2px;padding:7px 9px;font-size:12px}}.pagination-controls{{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;padding:12px 4px;color:#536178}}.pagination-controls button{{min-width:96px}}.section-heading{{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}}.section-heading p{{color:#64748b}}.metric-cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px;margin-top:24px}}.metric-card{{background:white;border:1px solid #e1e7f0;border-radius:16px;padding:20px;box-shadow:0 8px 24px #10234408;min-height:225px}}.metric-card>span{{display:block;color:#64748b;font-weight:650}}.metric-card>strong{{display:block;font-size:30px;margin:10px 0 2px;color:#172033}}.metric-card small{{display:block;color:#64748b}}.metric-card canvas{{display:block;width:100%;height:92px;margin-top:15px}}.process-card{{min-height:0}}#monitor-updated{{color:#64748b}}#monitor-error{{color:#b91c1c}}.admin-forms{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:20px;margin-top:26px}}.admin-forms form{{background:white;border:1px solid #e1e7f0;border-radius:12px;padding:20px}}.admin-forms h2{{margin-top:0}}.permission-matrix{{border:1px solid #dbe3ed;border-radius:8px;padding:12px;margin:18px 0}}.permission-matrix legend{{font-weight:700;padding:0 6px}}.permission-row{{display:grid;grid-template-columns:minmax(100px,1fr) repeat(4,auto);gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid #eef2f7}}.permission-row:last-child{{border-bottom:0}}.permission-row label{{margin:0;font-weight:400;font-size:12px;display:flex;align-items:center;gap:4px}}.permission-row input[type=checkbox]{{width:auto;margin:0}}#admin-notice{{min-height:20px;color:#475569}}.card{{width:min(420px,calc(100% - 32px));margin:12vh auto;background:white;padding:32px;border:1px solid #e3e9f2;border-radius:18px;box-shadow:0 20px 60px #10234418}}.brand{{width:40px;height:40px;display:grid;place-items:center;background:#dbeafe;color:#1d4ed8;border-radius:12px;font-weight:900;font-size:20px}}.card h1{{margin:18px 0 6px}}label{{display:block;margin:18px 0;font-weight:600}}input,textarea,select{{display:block;width:100%;margin-top:8px;border:1px solid #cbd5e1;border-radius:8px;padding:11px;font:inherit}}#record-fields textarea{{min-height:90px}}#record-fields input[type=checkbox]{{width:auto}}#record-fields input[readonly]{{background:#f8fafc;color:#64748b}}.card button{{width:100%}}#error{{color:#b91c1c;margin-top:12px}}dialog{{width:min(620px,calc(100% - 24px));border:0;border-radius:14px;padding:24px;box-shadow:0 20px 70px #0005}}dialog::backdrop{{background:#0f172a88}}textarea{{min-height:260px;font-family:ui-monospace,monospace}}.buttons{{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}}.buttons button:first-child{{background:#64748b}}@media(max-width:720px){{main{{grid-template-columns:1fr}}aside{{border-right:0;border-bottom:1px solid #e1e7f0}}.workspace{{padding:18px}}}}
 </style></head><body>{content}<script>
-let adminAuthorization='';let base=location.pathname;while(base.endsWith('/'))base=base.slice(0,-1);
-async function api(path, opts={{}}){{const headers={{...(opts.headers||{{}})}};if(opts.body)headers['Content-Type']='application/json';if(adminAuthorization)headers.Authorization=adminAuthorization;const r=await fetch(base+'/api'+path,{{...opts,headers,credentials:'omit'}});let data={{}};try{{data=await r.json()}}catch{{}}if(!r.ok)throw new Error(data.detail||'Request failed ('+r.status+')');return data}}
+let adminCsrf='';let base=location.pathname;while(base.endsWith('/'))base=base.slice(0,-1);
+async function api(path, opts={{}}){{const headers={{...(opts.headers||{{}})}};if(opts.body)headers['Content-Type']='application/json';if(adminCsrf)headers['X-CSRF-Token']=adminCsrf;const r=await fetch(base+'/api'+path,{{...opts,headers,credentials:'same-origin'}});let data={{}};try{{data=await r.json()}}catch{{}}if(!r.ok)throw new Error(data.detail||'Request failed ('+r.status+')');return data}}
 function esc(x){{return String(x??'').replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]))}}
 function beginBusy(button,label){{if(!button||button.dataset.busy==='true')return ()=>{{}};const original=button.innerHTML;button.dataset.busy='true';button.disabled=true;button.setAttribute('aria-busy','true');button.innerHTML='<span class="button-spinner" aria-hidden="true"></span>'+esc(label||'Working…');return ()=>{{button.innerHTML=original;button.disabled=false;button.removeAttribute('aria-busy');delete button.dataset.busy}}}}
 async function withBusy(button,action,label){{if(button?.dataset.busy==='true')return;const done=beginBusy(button,label);try{{return await action()}}finally{{done()}}}}
@@ -165,7 +179,7 @@ function edit(id){{if(!id)return;const dlg=document.getElementById('editor');con
 async function removeRow(id,button){{if(!confirm('Delete this record?'))return;return withBusy(button,async()=>{{await api('/models/'+encodeURIComponent(activeModel)+'/'+encodeURIComponent(id)+'?project='+encodeURIComponent(window.activeProject),{{method:'DELETE'}});await loadTable(activeModel,window.currentOffset||0,window.activeProject)}},'Deleting…')}}
 document.getElementById('cancel-editor')?.addEventListener('click',()=>document.getElementById('editor').close());
 document.querySelector('#record-form')?.addEventListener('submit',async e=>{{e.preventDefault();const error=document.getElementById('record-error');const done=beginBusy(e.submitter||document.getElementById('save'),'Saving…');error.textContent='';try{{const value={{}};for(const field of window.formFields){{if(field.readonly)continue;const input=document.getElementById('record-field-'+field.name);if(field.kind==='boolean'){{value[field.name]=input.checked;continue}}const raw=input.value;if(raw===''){{if(field.required)throw new Error(field.name+' is required');if(field.nullable&&!field.has_default)value[field.name]=null;continue}}if(field.kind==='json')value[field.name]=JSON.parse(raw);else if(field.kind==='integer')value[field.name]=Number(raw);else value[field.name]=raw}}const id=document.getElementById('editor').dataset.id;if(!id)throw new Error('Select a record to edit.');delete value[window.primaryKey];await api('/models/'+encodeURIComponent(activeModel)+'/'+encodeURIComponent(id)+'?project='+encodeURIComponent(window.activeProject),{{method:'PATCH',body:JSON.stringify(value)}});document.getElementById('editor').close();await loadTable(activeModel,window.currentOffset||0,window.activeProject)}}catch(err){{error.textContent=err.message}}finally{{done()}}}});
-document.getElementById('logout')?.addEventListener('click',()=>{{adminAuthorization='';location.reload()}});
+document.getElementById('logout')?.addEventListener('click',async e=>{{try{{await withBusy(e.currentTarget,()=>api('/logout',{{method:'POST'}}),'Signing out…');adminCsrf='';location.reload()}}catch(err){{document.getElementById('notice').textContent=err.message}}}});
 window.monitorHistory={{cpu:[],ram:[]}};function drawChart(id,values,color){{const canvas=document.getElementById(id);if(!canvas)return;const rect=canvas.getBoundingClientRect();const ratio=window.devicePixelRatio||1;canvas.width=Math.max(1,Math.floor(rect.width*ratio));canvas.height=Math.max(1,Math.floor(rect.height*ratio));const ctx=canvas.getContext('2d');ctx.scale(ratio,ratio);const w=rect.width,h=rect.height;ctx.clearRect(0,0,w,h);ctx.strokeStyle='#e8edf4';ctx.lineWidth=1;for(let i=1;i<=3;i++){{const y=h*i/4;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke()}}if(values.length<2)return;const max=Math.max(...values,1);const min=Math.min(0,...values);ctx.strokeStyle=color;ctx.lineWidth=2.5;ctx.lineJoin='round';ctx.beginPath();values.forEach((value,index)=>{{const x=index*(w/(values.length-1));const y=h-5-((value-min)/(max-min||1))*(h-10);if(index===0)ctx.moveTo(x,y);else ctx.lineTo(x,y)}});ctx.stroke();ctx.lineTo(w,h);ctx.lineTo(0,h);ctx.closePath();ctx.globalAlpha=.1;ctx.fillStyle=color;ctx.fill();ctx.globalAlpha=1}}
 async function refreshMonitor(){{try{{const d=await api('/monitor');document.getElementById('cpu-value').textContent=d.cpu_percent+'%';document.getElementById('ram-process-value').textContent=d.process_memory_mb+' MB';document.getElementById('ram-system-value').textContent='System RAM '+d.system_memory_percent+'%';document.getElementById('process-value').textContent='PID '+d.pid+' · '+d.thread_count+' threads';document.getElementById('process-name').textContent=d.process_name||'LenAPI process';document.getElementById('monitor-updated').textContent='Updated '+new Date().toLocaleTimeString();document.getElementById('monitor-error').textContent='';window.monitorHistory.cpu.push(Number(d.cpu_percent)||0);window.monitorHistory.ram.push(Number(d.process_memory_mb)||0);window.monitorHistory.cpu=window.monitorHistory.cpu.slice(-30);window.monitorHistory.ram=window.monitorHistory.ram.slice(-30);drawChart('cpu-chart',window.monitorHistory.cpu,'#2563eb');drawChart('ram-chart',window.monitorHistory.ram,'#7c3aed')}}catch(err){{document.getElementById('monitor-error').textContent=err.message}}}}
 document.getElementById('monitor')?.addEventListener('click',e=>withBusy(e.currentTarget,async()=>{{document.getElementById('model-workspace').hidden=true;document.getElementById('admin-workspace').hidden=true;document.getElementById('monitor-workspace').hidden=false;await refreshMonitor();clearInterval(window.monitorTimer);window.monitorTimer=setInterval(refreshMonitor,2000)}},'Loading…').catch(err=>{{document.getElementById('monitor-error').textContent=err.message}}));
@@ -177,7 +191,9 @@ document.getElementById('back-to-models')?.addEventListener('click',()=>{{docume
 document.getElementById('managed-admin')?.addEventListener('change',e=>{{const admin=window.adminRows?.[e.target.value];document.getElementById('managed-role').value=String(Boolean(admin?.is_superuser));permissionMatrix('edit-permission-matrix',admin?.permissions||{{}})}});
 document.getElementById('admin-create-form')?.addEventListener('submit',async e=>{{e.preventDefault();const notice=document.getElementById('admin-notice');const done=beginBusy(e.submitter,'Creating…');try{{const values=Object.fromEntries(new FormData(e.target));values.is_superuser=values.is_superuser==='true';values.permissions=readPermissionMatrix('create-permission-matrix');await api('/admins',{{method:'POST',body:JSON.stringify(values)}});e.target.reset();notice.textContent='Administrator created.';await loadAdmins()}}catch(err){{notice.textContent=err.message}}finally{{done()}}}});
 document.getElementById('admin-permissions-form')?.addEventListener('submit',async e=>{{e.preventDefault();const notice=document.getElementById('admin-notice');const done=beginBusy(e.submitter,'Saving…');const adminId=document.getElementById('managed-admin').value;try{{if(!adminId)throw new Error('Choose an administrator first.');const values={{is_superuser:document.getElementById('managed-role').value==='true',permissions:readPermissionMatrix('edit-permission-matrix')}};await api('/admins/'+encodeURIComponent(adminId),{{method:'PATCH',body:JSON.stringify(values)}});notice.textContent='Administrator updated.';await loadAdmins();document.getElementById('managed-admin').value=adminId;document.getElementById('managed-role').value=String(Boolean(window.adminRows[adminId]?.is_superuser));permissionMatrix('edit-permission-matrix',window.adminRows[adminId]?.permissions||{{}})}}catch(err){{notice.textContent=err.message}}finally{{done()}}}});
-document.getElementById('login')?.addEventListener('submit',async e=>{{e.preventDefault();const done=beginBusy(e.submitter,'Signing in…');const body=Object.fromEntries(new FormData(e.target));try{{const result=await api('/login',{{method:'POST',body:JSON.stringify(body)}});adminAuthorization='Basic '+btoa(unescape(encodeURIComponent(body.username+':'+body.password)));body.password='';document.querySelector('.card').hidden=true;document.getElementById('admin-dashboard').hidden=false;document.getElementById('who').textContent=result.identity.username;if(result.identity.root){{document.getElementById('admin-section').hidden=false;document.getElementById('admins').hidden=false;if(document.getElementById('monitor-section')){{document.getElementById('monitor-section').hidden=false;document.getElementById('monitor').hidden=false}}}}await loadModels()}}catch(err){{document.getElementById('error').textContent=err.message}}finally{{done()}}}});
+async function showDashboard(result){{adminCsrf=result.csrf_token;document.querySelector('.card').hidden=true;document.getElementById('admin-dashboard').hidden=false;document.getElementById('who').textContent=result.identity.username;document.getElementById('admin-section').hidden=!result.identity.root;document.getElementById('admins').hidden=!result.identity.root;if(document.getElementById('monitor-section')){{document.getElementById('monitor-section').hidden=!result.identity.root;document.getElementById('monitor').hidden=!result.identity.root}}await loadModels()}}
+document.getElementById('login')?.addEventListener('submit',async e=>{{e.preventDefault();const done=beginBusy(e.submitter,'Signing in…');const body=Object.fromEntries(new FormData(e.target));try{{const result=await api('/login',{{method:'POST',body:JSON.stringify(body)}});e.target.reset();await showDashboard(result)}}catch(err){{document.getElementById('error').textContent=err.message}}finally{{body.password='';done()}}}});
+api('/session').then(showDashboard).catch(()=>{{}});
 document.addEventListener('click',e=>{{const button=e.target.closest('button');if(!button||button.disabled||button.dataset.busy==='true'||(button.form&&button.type==='submit'))return;const done=beginBusy(button,'Working…');setTimeout(done,350)}});
 </script></body></html>'''
 
@@ -371,7 +387,7 @@ class AdminConsole:
         # created app/admin.py. When it exists, only explicitly registered
         # models are available through this admin console.
         if registered is None:
-            return discovered
+            return {}
         result = {}
         for name, options in registered.items():
             if name not in discovered:
@@ -404,25 +420,21 @@ class AdminConsole:
         excluded = set(policy.get("exclude", ()))
         primary_keys = {"id"} if is_document else {column.name for column in spec.primary_key.columns}
         return [field for field in selected if field not in excluded
-                and field not in primary_keys and field.lower() not in _SECRET_COLUMNS]
+                and field not in primary_keys and not _sensitive_field(field)]
 
     def _editable_fields(self, name, spec, is_document):
         readonly = set(self._model_policy(name).get("readonly", ()))
         return set(self._visible_fields(name, spec, is_document)) - readonly
 
-    def _identity(self, authorization):
-        if not isinstance(authorization, str) or not authorization.startswith("Basic "):
-            return None
-        try:
-            credentials = base64.b64decode(authorization[6:], validate=True).decode("utf-8")
-            username, password = credentials.split(":", 1)
-        except (ValueError, UnicodeDecodeError):
-            return None
-        authenticated = self.app.docs_guard._authenticate(username, password)
+    def _identity(self, authenticated):
+        """Resolve current permissions for a verified server side session."""
         if authenticated is None:
             return None
         if self.app.mongodb is not None:
-            admin = self.app.mongodb.collection(project_object_name("admin_user")).find_one({"username": username.strip()})
+            from .mongodb import _object_id
+            admin = self.app.mongodb.collection(project_object_name("admin_user")).find_one({
+                "_id": _object_id(authenticated["id"])
+            })
             if admin is None:
                 return None
             permissions = admin.get("permissions", {})
@@ -446,7 +458,48 @@ class AdminConsole:
             perms = json.loads(row.permissions or "{}")
         except (TypeError, ValueError):
             perms = {}
-        return {"id": row.id, "username": row.username, "root": bool(row.is_superuser), "permissions": perms}
+        return {"id": row.id, "username": row.username, "root": bool(row.is_superuser),
+                "permissions": perms if isinstance(perms, dict) else {}}
+
+    @staticmethod
+    def _csrf(session_id):
+        return hmac.new(session_id.encode(), b"lenapi-admin-csrf-v1", hashlib.sha256).hexdigest()
+
+    async def _attempt(self, key):
+        if self.app.security_store is not None:
+            count, retry = await self.app.security_store.increment(key, self.app.docs_login_window_seconds)
+        else:
+            now = time.monotonic()
+            with self._login_attempts_lock:
+                expires, count = self._login_attempts.get(
+                    key, (now + self.app.docs_login_window_seconds, 0)
+                )
+                count += 1
+                self._login_attempts[key] = (expires, count)
+                retry = max(1, int(expires - now + 0.999))
+        return retry if count > self.app.docs_login_max_attempts else 0
+
+    async def _clear_attempt(self, key):
+        if self.app.security_store is not None:
+            await self.app.security_store.delete(key)
+        else:
+            with self._login_attempts_lock:
+                self._login_attempts.pop(key, None)
+
+    @staticmethod
+    def _same_origin(req, scope):
+        if req.headers.get("sec-fetch-site") == "cross-site":
+            return False
+        origin = req.headers.get("origin")
+        if not origin:
+            return True
+        try:
+            parsed = urlsplit(origin)
+            return (parsed.scheme == scope.get("scheme", "http")
+                    and parsed.netloc.lower() == req.headers.get("host", "").lower()
+                    and not parsed.username and not parsed.password)
+        except ValueError:
+            return False
 
     @staticmethod
     def _has(identity, model_name, capability):
@@ -459,6 +512,13 @@ class AdminConsole:
         return JSONResponse({"detail": detail}, status_code=status)
 
     async def dispatch(self, scope, receive, *, identity_override=None, internal=False):
+        response = await self._dispatch(scope, receive, identity_override=identity_override, internal=internal)
+        if response is not None:
+            response.headers.update({"cache-control": "no-store", "x-content-type-options": "nosniff",
+                                     "x-frame-options": "DENY", "referrer-policy": "no-referrer"})
+        return response
+
+    async def _dispatch(self, scope, receive, *, identity_override=None, internal=False):
         path = scope.get("path", "")
         method = scope.get("method", "GET").upper()
         base = self.path
@@ -470,36 +530,44 @@ class AdminConsole:
         req = Request(scope, receive, max_body_size=self.app.max_request_body_size,
                       body_timeout=self.app.request_body_timeout)
         if path in {base, base + "/"} and method == "GET":
-            response = Response(_admin_html(self.app.title, login=True, monitor=self.monitor),
-                                media_type="text/html; charset=utf-8")
+            nonce = secrets.token_urlsafe(24)
+            page = _admin_html(self.app.title, login=True, monitor=self.monitor)
+            page = page.replace("<style>", f'<style nonce="{nonce}">', 1)
+            page = page.replace("<script>", f'<script nonce="{nonce}">', 1)
+            response = Response(page, media_type="text/html; charset=utf-8", headers={
+                "content-security-policy": (
+                    f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+                    "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; "
+                    "base-uri 'none'; form-action 'self'"
+                )
+            })
             return response
         if not path.startswith(base + "/api/"):
             return self._response(405, "Method not allowed")
         endpoint = path[len(base + "/api"):]
+        cookie_name = "lenapi_admin_console_session"
+        cookie_path = base or "/"
+        secure = (self.cookie_secure if self.cookie_secure is not None else scope.get("scheme") == "https")
+        if method not in {"GET", "HEAD", "OPTIONS"} and not self._same_origin(req, scope):
+            return self._response(403, "Cross origin admin request denied")
         if endpoint == "/login" and method == "POST":
+            if req.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                return self._response(415, "JSON login required")
             try:
                 data = await req.json()
             except Exception:
                 return self._response(400, "Invalid login request")
+            if (not isinstance(data, dict) or not isinstance(data.get("username"), str)
+                    or not isinstance(data.get("password"), str)
+                    or not 1 <= len(data["username"]) <= 120 or not 1 <= len(data["password"]) <= 128):
+                return self._response(400, "Invalid login request")
             client_ip = req.client_ip or "unknown"
-            now = time.monotonic()
             key = f"admin_login:{self.path}:{client_ip}"
             try:
-                if self.app.security_store is not None:
-                    attempts, retry_after = await self.app.security_store.increment(
-                        key, self.app.docs_login_window_seconds
-                    )
-                else:
-                    with self._login_attempts_lock:
-                        expires, attempts = self._login_attempts.get(
-                            client_ip, (now + self.app.docs_login_window_seconds, 0)
-                        )
-                        attempts += 1
-                        self._login_attempts[client_ip] = (expires, attempts)
-                        retry_after = max(1, int(expires - now + 0.999))
+                retry_after = await self._attempt(key)
             except (MemoryStoreFull, SecurityStoreUnavailable):
                 return self._response(503, "Admin login storage unavailable")
-            if attempts > self.app.docs_login_max_attempts:
+            if retry_after:
                 return JSONResponse({"detail": "Too many login attempts. Try again later."},
                                     status_code=429, headers={"retry-after": str(retry_after)})
             try:
@@ -508,30 +576,58 @@ class AdminConsole:
                 return self._response(503, "Admin account database is unavailable")
             if user is None:
                 return self._response(401, "Invalid username or password")
-            if self.app.security_store is not None:
-                try:
-                    await self.app.security_store.delete(key)
-                except SecurityStoreUnavailable:
-                    return self._response(503, "Admin login storage unavailable")
-            else:
-                with self._login_attempts_lock:
-                    self._login_attempts.pop(client_ip, None)
-            auth_header = "Basic " + base64.b64encode(
-                f"{data.get('username', '')}:{data.get('password', '')}".encode("utf-8")
-            ).decode("ascii")
-            identity = await asyncio.to_thread(self._identity, auth_header)
-            if identity is None:
-                return self._response(503, "Admin account database is unavailable")
-            return JSONResponse({"authenticated": True, "identity": {
-                "username": identity["username"], "root": identity["root"]
-            }})
+            try:
+                identity = await asyncio.to_thread(self._identity, user)
+                if identity is None:
+                    return self._response(503, "Admin account database is unavailable")
+                await self._clear_attempt(key)
+                await self._clear_attempt(f"admin_session_fail:{self.path}:{client_ip}")
+                session_id = await self.app.docs_guard.create_session(
+                    str(identity["id"]), lifetime_seconds=self.app.admin_session_lifetime_seconds,
+                    purpose="admin_console"
+                )
+            except (RuntimeError, SecurityStoreUnavailable):
+                return self._response(503, "Admin session storage unavailable")
+            response = JSONResponse({"authenticated": True, "csrf_token": self._csrf(session_id),
+                                     "identity": {"username": identity["username"], "root": identity["root"]}})
+            response.set_cookie(cookie_name, session_id, path=cookie_path, secure=secure,
+                                httponly=True, samesite="strict",
+                                max_age=self.app.admin_session_lifetime_seconds)
+            return response
         identity = identity_override
+        session_id = None
         if identity is None:
-            identity = await asyncio.to_thread(self._identity, req.headers.get("authorization", ""))
+            session_id = req.cookies.get(cookie_name)
+            if session_id and not re.fullmatch(r"[A-Za-z0-9_-]{43}", session_id):
+                session_id = None
+            try:
+                user = await self.app.docs_guard.resolve_session(session_id, purpose="admin_console")
+                identity = await asyncio.to_thread(self._identity, user) if user else None
+                if identity is None and (session_id or req.headers.get("authorization") or endpoint != "/session"):
+                    retry = await self._attempt(f"admin_session_fail:{self.path}:{req.client_ip or 'unknown'}")
+                    if retry:
+                        return JSONResponse({"detail": "Too many authentication attempts"}, status_code=429,
+                                            headers={"retry-after": str(retry)})
+            except (RuntimeError, SecurityStoreUnavailable):
+                return self._response(503, "Admin session storage unavailable")
         if identity is None:
             return self._response(401, "Admin sign in required")
+        if not internal and method not in {"GET", "HEAD", "OPTIONS"}:
+            supplied = req.headers.get("x-csrf-token", "")
+            if (not session_id or not re.fullmatch(r"[0-9a-f]{64}", supplied)
+                    or not hmac.compare_digest(supplied, self._csrf(session_id))):
+                return self._response(403, "Invalid CSRF token")
+        if endpoint == "/session" and method == "GET":
+            return JSONResponse({"authenticated": True, "csrf_token": self._csrf(session_id),
+                                 "identity": {"username": identity["username"], "root": identity["root"]}})
         if endpoint == "/logout" and method == "POST":
-            return JSONResponse({"logged_out": True})
+            try:
+                await self.app.docs_guard.delete_session(session_id, purpose="admin_console")
+            except RuntimeError:
+                return self._response(503, "Admin session storage unavailable")
+            response = JSONResponse({"logged_out": True})
+            response.delete_cookie(cookie_name, path=cookie_path)
+            return response
         if endpoint == "/models" and method == "GET":
             models = []
             projects = self._project_admins()
@@ -821,9 +917,7 @@ class AdminConsole:
 
     def _list_model_records(self, spec, model_name, limit, offset, is_document, visible_fields=None):
         if is_document:
-            columns = visible_fields if visible_fields is not None else [
-                name for name in spec.model_fields if name.lower() not in _SECRET_COLUMNS
-            ]
+            columns = visible_fields or []
             collection = self.app.mongodb.collection(model_name)
             total_count = collection.count_documents({})
             raw_rows = list(collection.find().skip(offset).limit(limit))
@@ -834,13 +928,10 @@ class AdminConsole:
                 record = spec._from_document(raw)
                 row = record.model_dump(mode="json", include=set(columns) | {"id"})
                 values.append(row)
-                if self._model_policy(model_name).get("model") is not None:
-                    label = next((row.get(field) for field in columns
-                                  if row.get(field) is not None), type(record).__name__)
-                    display.append(json.dumps(label, ensure_ascii=False)
-                                   if isinstance(label, (dict, list)) else str(label))
-                else:
-                    display.append(_model_display(record, MongoDocument))
+                label = next((row.get(field) for field in columns
+                              if row.get(field) is not None), str(row.get("id", "")))
+                display.append(json.dumps(label, ensure_ascii=False)
+                               if isinstance(label, (dict, list)) else str(label))
             return columns, values, "id", display, total_count
         table = spec
         visible = set(visible_fields) if visible_fields is not None else None
@@ -858,17 +949,13 @@ class AdminConsole:
         with self.app.database.session_factory() as session:
             total_count = session.scalar(select(func.count()).select_from(table)) or 0
             records = session.scalars(select(model_class).limit(limit).offset(offset)).all()
-            # Evaluate labels while the session is open, allowing __str__ to
-            # access ORM relationships such as ``self.course.title``.
-            display = [_model_display(record, Model) for record in records]
             values = [{**{column.name: _json_value(getattr(record, column.key))
                         for column in columns},
                        primary_key: _json_value(getattr(record, primary_column.key))}
                       for record in records]
-            if self._model_policy(model_name).get("model") is not None:
-                display = [str(next((row.get(field) for field in visible_fields
-                                     if row.get(field) is not None), type(record).__name__))
-                           for record, row in zip(records, values)]
+            display = [str(next((row.get(field) for field in (visible_fields or ())
+                                 if row.get(field) is not None), row.get(primary_key, "")))
+                       for row in values]
         return columns, values, primary_key, display, total_count
 
     @staticmethod
@@ -878,7 +965,7 @@ class AdminConsole:
         readonly = set(readonly)
         if is_document:
             for name, field in spec.model_fields.items():
-                if (name == "id" or name.lower() in _SECRET_COLUMNS
+                if (name == "id" or _sensitive_field(name)
                         or (visible is not None and name not in visible)):
                     continue
                 annotation = str(field.annotation).lower()
@@ -909,7 +996,7 @@ class AdminConsole:
 
         primary_keys = {column.name for column in spec.primary_key.columns}
         for column in spec.columns:
-            if (column.name in primary_keys or column.name.lower() in _SECRET_COLUMNS
+            if (column.name in primary_keys or _sensitive_field(column.name)
                     or (visible is not None and column.name not in visible)):
                 continue
             field_type = column.type
@@ -1000,7 +1087,7 @@ class AdminConsole:
                 raise ValueError(f"Field cannot be edited: {name}")
             if name not in table.columns:
                 raise ValueError(f"Unknown field: {name}")
-            if name in pk_names or name.lower() in _SECRET_COLUMNS:
+            if name in pk_names or _sensitive_field(name):
                 raise ValueError(f"Field cannot be edited: {name}")
             result[name] = cls._coerce(table.c[name], value)
         return result
@@ -1014,7 +1101,7 @@ class AdminConsole:
                 raise ValueError(f"Field cannot be edited: {name}")
             if name not in document_model.model_fields or name == "id":
                 raise ValueError(f"Unknown or protected field: {name}")
-            if name.lower() in _SECRET_COLUMNS:
+            if _sensitive_field(name):
                 raise ValueError(f"Credential field cannot be edited in the admin UI: {name}")
         return values
 

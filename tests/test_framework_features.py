@@ -1832,3 +1832,18 @@ def test_webhook_renews_lease_while_processing():
         asyncio.run(run())
     finally:
         hook_app.database.close()
+
+
+def test_endpoint_hints_ignore_descriptive_return_annotation():
+    from lenapi.request import endpoint_type_hints
+
+    def endpoint(limit: "int") -> "Bad Request":
+        return limit
+
+    assert endpoint_type_hints(endpoint) == {"limit": int}
+
+    def invalid_parameter(limit: "Bad Request"):
+        return limit
+
+    with pytest.raises(TypeError, match="Invalid endpoint parameter annotation"):
+        endpoint_type_hints(invalid_parameter)

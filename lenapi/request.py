@@ -248,9 +248,21 @@ def upload_file_shape(annotation) -> str | None:
 
 
 def endpoint_type_hints(endpoint) -> dict:
-    """Resolve postponed annotations when possible, preserving safe fallbacks."""
+    """Resolve endpoint parameters without requiring a valid return annotation."""
     try:
-        return get_type_hints(endpoint)
+        # Route binding and OpenAPI request schemas only need parameter hints.
+        # A descriptive return annotation such as "Bad Request" is not a type.
+        annotations = dict(getattr(endpoint, "__annotations__", {}))
+        annotations.pop("return", None)
+        def parameters_only():
+            pass
+        parameters_only.__annotations__ = annotations
+        return get_type_hints(parameters_only, globalns=getattr(endpoint, "__globals__", None))
+    except SyntaxError as exc:
+        raise TypeError(
+            "Invalid endpoint parameter annotation. Use a Python type such as "
+            "int, str, or a schema class."
+        ) from exc
     except (NameError, TypeError, AttributeError):
         return {}
 

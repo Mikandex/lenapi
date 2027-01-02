@@ -9,7 +9,7 @@ if sys.version_info < (3, 11):
         "on 2026-10-01 and is no longer supported."
     )
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 
 
 def __getattr__(name: str):
@@ -40,6 +40,7 @@ from .models import (
     AutoField,
     Avg,
     AdminUser,
+    SuspiciousIP,
     BigIntField,
     BigIntegerField,
     BooleanField,
@@ -100,6 +101,8 @@ from .policies import (
     SubscriptionMiddleware, SubscriptionService,
 )
 from .devices import TrustedDeviceMiddleware
+from .bot import BotDetectionMiddleware, classify_user_agent
+from .ip_directory import IPDirectory, IPReputationMiddleware
 from .policies import AllowDeviceMiddleware
 from .response import FileResponse, HTTPException, JSONResponse, RedirectResponse, Response
 from .events import EventSourceResponse, SSEEvent, StreamingResponse, EventComment
@@ -147,7 +150,7 @@ __all__ = [
     "ProfilingMiddleware", "ETagMiddleware", "SessionMiddleware", "TenantAuthMiddleware",
     "AIUsageMiddleware", "DeviceDetectionMiddleware", "GeolocationMiddleware",
     "LocaleMiddleware", "TimezoneMiddleware", "PrometheusMiddleware", "BrotliMiddleware",
-    "SubscriptionMiddleware", "SubscriptionService", "TrustedDeviceMiddleware", "AllowDeviceMiddleware",
+    "SubscriptionMiddleware", "SubscriptionService", "TrustedDeviceMiddleware", "AllowDeviceMiddleware", "BotDetectionMiddleware", "classify_user_agent", "SuspiciousIP", "IPDirectory", "IPReputationMiddleware",
     "EventSourceResponse", "SSEEvent", "StreamingResponse", "EventComment",
     "generate_otp", "OTPService", "configure_email", "graphql", "soap",
 ]

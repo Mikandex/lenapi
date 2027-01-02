@@ -23,8 +23,14 @@ class SecurityStoreUnavailable(RuntimeError):
 class DatabaseSecurityStore:
     """Persist security state in the application's migrated SQL database."""
 
-    def __init__(self, engine) -> None:
+    def __init__(self, engine, namespace=None) -> None:
         self.engine = engine
+        self.table = SECURITY_STORE_TABLE
+        if namespace is not None:
+            from sqlalchemy import MetaData
+            name = project_object_name("lenapi_security_store", namespace=namespace)
+            if self.table.name != name:
+                self.table = self.table.to_metadata(MetaData(), name=name)
         self._cleanup_lock = threading.Lock()
         self._next_cleanup = time.monotonic() + DATABASE_CLEANUP_INTERVAL
 
@@ -36,15 +42,15 @@ class DatabaseSecurityStore:
         for _ in range(max_batches):
             with self.engine.begin() as connection:
                 keys = connection.execute(
-                    select(SECURITY_STORE_TABLE.c.key)
-                    .where(SECURITY_STORE_TABLE.c.expires_at <= now)
+                    select(self.table.c.key)
+                    .where(self.table.c.expires_at <= now)
                     .limit(batch_size)
                 ).scalars().all()
                 if not keys:
                     break
-                result = connection.execute(delete(SECURITY_STORE_TABLE).where(
-                    SECURITY_STORE_TABLE.c.key.in_(keys),
-                    SECURITY_STORE_TABLE.c.expires_at <= now,
+                result = connection.execute(delete(self.table).where(
+                    self.table.c.key.in_(keys),
+                    self.table.c.expires_at <= now,
                 ))
                 removed += result.rowcount
             if len(keys) < batch_size:
@@ -79,27 +85,27 @@ class DatabaseSecurityStore:
         dialect = self.engine.dialect.name
         if dialect == "sqlite":
             from sqlalchemy.dialects.sqlite import insert as dialect_insert
-            statement = dialect_insert(SECURITY_STORE_TABLE).values(key=digest, **values)
+            statement = dialect_insert(self.table).values(key=digest, **values)
             statement = statement.on_conflict_do_update(index_elements=["key"], set_=values)
         elif dialect == "postgresql":
             from sqlalchemy.dialects.postgresql import insert as dialect_insert
-            statement = dialect_insert(SECURITY_STORE_TABLE).values(key=digest, **values)
+            statement = dialect_insert(self.table).values(key=digest, **values)
             statement = statement.on_conflict_do_update(index_elements=["key"], set_=values)
         elif dialect == "mysql":
             from sqlalchemy.dialects.mysql import insert as dialect_insert
-            statement = dialect_insert(SECURITY_STORE_TABLE).values(key=digest, **values)
+            statement = dialect_insert(self.table).values(key=digest, **values)
             statement = statement.on_duplicate_key_update(**values)
         else:
             with self.engine.begin() as connection:
                 result = connection.execute(
-                    update(SECURITY_STORE_TABLE).where(SECURITY_STORE_TABLE.c.key == digest).values(**values)
+                    update(self.table).where(self.table.c.key == digest).values(**values)
                 )
                 if result.rowcount == 0:
                     try:
-                        connection.execute(insert(SECURITY_STORE_TABLE).values(key=digest, **values))
+                        connection.execute(insert(self.table).values(key=digest, **values))
                     except IntegrityError:
                         connection.execute(
-                            update(SECURITY_STORE_TABLE).where(SECURITY_STORE_TABLE.c.key == digest).values(**values)
+                            update(self.table).where(self.table.c.key == digest).values(**values)
                         )
             return
         with self.engine.begin() as connection:
@@ -111,15 +117,15 @@ class DatabaseSecurityStore:
         now = time.time()
         with self.engine.begin() as connection:
             row = connection.execute(
-                select(SECURITY_STORE_TABLE.c.value, SECURITY_STORE_TABLE.c.expires_at)
-                .where(SECURITY_STORE_TABLE.c.key == digest)
+                select(self.table.c.value, self.table.c.expires_at)
+                .where(self.table.c.key == digest)
             ).first()
             if row is None:
                 return None
             if row.expires_at is not None and row.expires_at <= now:
-                connection.execute(delete(SECURITY_STORE_TABLE).where(
-                    SECURITY_STORE_TABLE.c.key == digest,
-                    SECURITY_STORE_TABLE.c.expires_at <= now,
+                connection.execute(delete(self.table).where(
+                    self.table.c.key == digest,
+                    self.table.c.expires_at <= now,
                 ))
                 return None
             return row.value
@@ -131,8 +137,8 @@ class DatabaseSecurityStore:
 
     def _delete(self, key: str) -> None:
         with self.engine.begin() as connection:
-            connection.execute(delete(SECURITY_STORE_TABLE).where(
-                SECURITY_STORE_TABLE.c.key == self._key(key)
+            connection.execute(delete(self.table).where(
+                self.table.c.key == self._key(key)
             ))
 
     def _claim(self, key: str, ttl: int, value: str = "1") -> int:
@@ -143,24 +149,24 @@ class DatabaseSecurityStore:
         now = time.time()
         try:
             with self.engine.begin() as connection:
-                connection.execute(delete(SECURITY_STORE_TABLE).where(
-                    SECURITY_STORE_TABLE.c.key == digest,
-                    SECURITY_STORE_TABLE.c.expires_at <= now,
+                connection.execute(delete(self.table).where(
+                    self.table.c.key == digest,
+                    self.table.c.expires_at <= now,
                 ))
-                connection.execute(insert(SECURITY_STORE_TABLE).values(
+                connection.execute(insert(self.table).values(
                     key=digest, value=value, expires_at=now + ttl
                 ))
             return 0
         except IntegrityError:
             with self.engine.connect() as connection:
                 expires_at = connection.execute(
-                    select(SECURITY_STORE_TABLE.c.expires_at).where(SECURITY_STORE_TABLE.c.key == digest)
+                    select(self.table.c.expires_at).where(self.table.c.key == digest)
                 ).scalar_one_or_none()
             return max(1, int(expires_at - time.time() + 0.999)) if expires_at is not None else 1
 
     def _update_lease(self, key, owner, value, ttl):
         now = time.time()
-        table = SECURITY_STORE_TABLE
+        table = self.table
         with self.engine.begin() as connection:
             condition = (table.c.key == self._key(key), table.c.value == owner,
                          table.c.expires_at > now)
@@ -187,33 +193,33 @@ class DatabaseSecurityStore:
         digest = self._key(key)
         now = time.time()
         expires = now + window_seconds
-        expired = SECURITY_STORE_TABLE.c.expires_at <= now
+        expired = self.table.c.expires_at <= now
         updates = {
             # Keep CASE branches integer-typed for PostgreSQL, then cast the
             # result back to text for the shared store's value column.
             "value": cast(
                 case(
                     (expired, 1),
-                    else_=cast(SECURITY_STORE_TABLE.c.value, Integer) + 1,
+                    else_=cast(self.table.c.value, Integer) + 1,
                 ),
                 String(64),
             ),
-            "expires_at": case((expired, expires), else_=SECURITY_STORE_TABLE.c.expires_at),
+            "expires_at": case((expired, expires), else_=self.table.c.expires_at),
         }
         dialect = self.engine.dialect.name
         if dialect == "sqlite":
             from sqlalchemy.dialects.sqlite import insert as dialect_insert
-            statement = dialect_insert(SECURITY_STORE_TABLE).values(
+            statement = dialect_insert(self.table).values(
                 key=digest, value="1", expires_at=expires
             ).on_conflict_do_update(index_elements=["key"], set_=updates)
         elif dialect == "postgresql":
             from sqlalchemy.dialects.postgresql import insert as dialect_insert
-            statement = dialect_insert(SECURITY_STORE_TABLE).values(
+            statement = dialect_insert(self.table).values(
                 key=digest, value="1", expires_at=expires
             ).on_conflict_do_update(index_elements=["key"], set_=updates)
         elif dialect == "mysql":
             from sqlalchemy.dialects.mysql import insert as dialect_insert
-            statement = dialect_insert(SECURITY_STORE_TABLE).values(
+            statement = dialect_insert(self.table).values(
                 key=digest, value="1", expires_at=expires
             ).on_duplicate_key_update(**updates)
         else:
@@ -221,8 +227,8 @@ class DatabaseSecurityStore:
         with self.engine.begin() as connection:
             connection.execute(statement)
             row = connection.execute(
-                select(SECURITY_STORE_TABLE.c.value, SECURITY_STORE_TABLE.c.expires_at)
-                .where(SECURITY_STORE_TABLE.c.key == digest)
+                select(self.table.c.value, self.table.c.expires_at)
+                .where(self.table.c.key == digest)
             ).one()
         return int(row.value), max(1, int(row.expires_at - time.time() + 0.999))
 
@@ -518,14 +524,14 @@ class MongoSecurityStore:
             raise SecurityStoreUnavailable("MongoDB security storage is unavailable") from exc
 
 
-def create_security_store(backend: str, *, engine=None, redis_url: str | None = None, mongodb=None):
+def create_security_store(backend: str, *, engine=None, redis_url: str | None = None, mongodb=None, namespace=None):
     backend = backend.lower()
     if backend == "database":
         if mongodb is not None:
             return MongoSecurityStore(mongodb)
         if engine is None:
             raise ValueError("Database security storage requires an application Database")
-        return DatabaseSecurityStore(engine)
+        return DatabaseSecurityStore(engine, namespace=namespace)
     if backend == "redis":
         if not redis_url:
             raise ValueError("Redis security storage requires REDIS_URL")

@@ -416,3 +416,5 @@ from .policies import (
     SubscriptionMiddleware, AllowDeviceMiddleware,
 )
 from .devices import TrustedDeviceMiddleware
+from .bot import BotDetectionMiddleware
+from .ip_directory import IPReputationMiddleware

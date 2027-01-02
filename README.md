@@ -70,6 +70,310 @@ auth_logger.warning("Login attempt rejected")
 
 LenApi prints `INFO` and higher by default. You can change the level or add your own handlers with Python's standard `logging` module.
 
+## Optional CAPTCHA
+
+New projects include the CAPTCHA router in `main.py` and the image extra in
+`requirements.txt`. Install it with `python -m pip install -r requirements.txt`.
+Existing projects can add the following configuration manually.
+
+Install the image dependency with `python -m pip install 'lenapi[captcha]'`.
+Arithmetic challenges do not require Pillow. Each challenge expires and can
+be verified successfully once.
+
+```python
+from lenapi import LENAPI
+from lenapi.captcha import Captcha
+
+app = LENAPI()
+captcha = Captcha(app=app)  # image_type="b4", length=6, expires=300, max_attempts=3
+app.include_router(captcha.router(prefix="/captcha"))
+```
+
+`b4` returns a PNG data URL in `image` using Base64 encoding.
+`image_type` accepts `b4`, `png`, `jpeg`, or `base64`. PNG and JPEG return an
+`image_url` that serves the generated image. Base64 returns an `image`
+data URL suitable for an HTML image source. Each call to `GET /captcha/`
+creates a new challenge. `POST /captcha/verify` accepts `captcha_id` and
+`answer` and consumes a successful challenge.
+
+Image challenges contain at least one uppercase letter, one lowercase letter
+and one digit. Answers are case-sensitive. Ambiguous characters such as `O`,
+`0` and `1` are omitted.
+
+`captcha.router()` returns a LenAPI `Router`. Mount it with
+`app.include_router(captcha.router(prefix="/captcha"))`. Its routes share a
+30-per-minute IP throttle. CAPTCHA rendering runs when a challenge is requested.
+For a custom router, call `await captcha.create()` and
+`await captcha.verify(captcha_id=..., answer=...)` from your own routes.
+
+For arithmetic challenges, use `Captcha(app=app, type="arithmetic")`.
+The response includes a `question` instead of an image.
+
+To protect an action, call `await captcha.verify(captcha_id=..., answer=...)`
+inside the action before performing it. A successful standalone verification
+already consumes the challenge.
+
+When passing `app=app`, CAPTCHA uses the project's `SECRET_KEY` by default.
+An explicit `secret=` overrides it. Without a project secret, set
+`LENAPI_CAPTCHA_SECRET` or pass `secret=`. Use the same private secret of at
+least 32 bytes on every worker. Memory storage is local to one process.
+Configure Redis or database security storage for multiple workers.
+Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`
+and keep it outside source control. For example, set it in your `.env` file.
+
+```python
+import os
+from lenapi import LENAPI, HTTPException
+from lenapi.captcha import Captcha
+from pydantic import BaseModel
+
+app = LENAPI()
+captcha = Captcha(app=app, type="arithmetic", expires=300, max_attempts=3)
+app.include_router(captcha.router())
+
+class LoginInput(BaseModel):
+    captcha_id: str
+    answer: str
+
+@app.post("/login")
+async def login(payload: LoginInput):
+    if not await captcha.verify(captcha_id=payload.captcha_id, answer=payload.answer):
+        raise HTTPException(400, "Invalid or expired CAPTCHA")
+    # Verify the user's credentials here before issuing a session or token.
+    return {"message": "CAPTCHA verified"}
+```
+
+Submit the challenge directly to the protected action. Do not first call
+`/captcha/verify` and then treat its client-visible result as proof of login.
+CAPTCHA is an additional abuse deterrent and does not replace authentication
+or rate limiting. Image and arithmetic challenges can be solved by automated
+clients, so apply server-side throttling to challenge and action endpoints.
+
+## Suspicious IP directory
+
+LenAPI provides a framework-owned `SuspiciousIP` model and `app.ip_directory`
+for managing flagged IPv4 and IPv6 addresses in the configured SQL database.
+Create and apply the migration before using the directory.
+
+```bash
+python lenora.py migration
+python lenora.py migrate
+```
+
+Manage entries from trusted application code or an authenticated administrator
+route. Never expose directory management publicly.
+
+```python
+# Inside an authorized async handler or task
+await app.ip_directory.add(
+    "192.0.2.10", reason="Repeated abuse", risk_score=100, ttl_seconds=3600
+)
+entry = await app.ip_directory.get("192.0.2.10")  # active and unexpired only
+entries = await app.ip_directory.list(limit=50, offset=0)
+removed = await app.ip_directory.remove("192.0.2.10")
+```
+
+Omit `ttl_seconds` for an entry with no expiry. Adding an existing address
+updates and reactivates it. IPv4-mapped IPv6 addresses are normalized.
+
+To deny flagged addresses on all HTTP routes, enable the middleware.
+
+```python
+from lenapi import IPReputationMiddleware
+
+app.add_middleware(IPReputationMiddleware, directory=app.ip_directory)
+```
+
+Use `block=False` to monitor instead. The request then exposes the score in
+`request.state.get("ip_security_risk")`. To use the score on selected bot-
+protected POST routes, pass the directory to the bot middleware instead.
+
+```python
+from lenapi import BotDetectionMiddleware
+
+app.add_middleware(
+    BotDetectionMiddleware,
+    protected_paths=["/login", "/register"],
+    ip_directory=app.ip_directory,
+    store=app.security_store,
+    namespace=app.project_namespace or "default",
+)
+```
+
+The bot middleware uses the higher of the directory score and its calculated
+score. The global IP middleware denies any active entry by default regardless
+of score. Both query the SQL directory on checked requests and return 503 if
+the directory is unavailable. Configure trusted proxies so the ASGI client
+address is accurate. Shared IPs can affect multiple users. The directory is
+SQL-backed and does not support MongoDB.
+
+Entries can also be added automatically. Enable this explicitly on either
+middleware. Automatic entries expire and never overwrite an active manual
+entry or extend an existing flag.
+
+```python
+app.add_middleware(
+    BotDetectionMiddleware,
+    protected_paths=["/login", "/register"],
+    ip_directory=app.ip_directory,
+    store=app.security_store,
+    namespace=app.project_namespace or "default",
+    auto_add=True,
+    auto_add_threshold=90,
+    auto_add_ttl=300,  # seconds
+)
+```
+
+The IP reputation middleware can also record a downstream risk score. Register
+it outside the middleware that computes the score so it can observe the result.
+It accepts `bot_risk_score` or `risk_score["score"]` from request state.
+Scores must use your configured 0–100 scale. The current `RiskScoreMiddleware`
+uses configurable weights and does not default to that scale.
+
+```python
+app.add_middleware(
+    IPReputationMiddleware,
+    directory=app.ip_directory,
+    auto_add=True,
+    auto_add_threshold=90,
+    auto_add_ttl=300,
+)
+# Add the downstream risk middleware after this one.
+```
+
+Manual `app.ip_directory.add(...)` remains available. Automatic additions can
+affect other users behind a shared IP. Use short expirations and tune scores
+before enabling automatic blocking. A score recorded by the global IP
+middleware takes effect on subsequent requests.
+
+## Bot detection middleware
+
+CAPTCHA is optional. For rate limiting and temporary restrictions alone, use
+the middleware without a CAPTCHA instance.
+
+```python
+from lenapi import LENAPI, BotDetectionMiddleware
+
+app = LENAPI()
+app.add_middleware(
+    BotDetectionMiddleware,
+    protected_paths=["/login", "/register"],
+    store=app.security_store,  # optional shared security store
+    namespace=app.project_namespace or "default",
+)
+```
+
+With no `captcha`, the middleware applies stricter rate limits at the challenge
+threshold and can temporarily restrict requests at the block threshold. It does
+not return CAPTCHA challenges or score CAPTCHA failures. If `store` is omitted
+and no CAPTCHA is supplied, counters use process-local memory. Configure
+`SECURITY_STORAGE` as `redis` or `database` and pass `app.security_store` for
+shared counters across workers. Database storage requires migration.
+
+Set the challenge threshold to 60 to start stricter limits at risk 60 when
+CAPTCHA is omitted. At 90, the default block threshold in this example
+temporarily restricts the client for 300 seconds.
+
+```python
+app.add_middleware(
+    BotDetectionMiddleware,
+    protected_paths=["/login", "/register"],
+    store=app.security_store,
+    namespace=app.project_namespace or "default",
+    challenge_threshold=60,
+    strict_threshold=70,
+    block_threshold=90,
+    restriction_seconds=300,
+    windows=[
+        (1, 10, 25),
+        (10, 30, 40),
+        (60, 60, 60),
+        (300, 150, 65),
+        (600, 300, 70),
+    ],
+)
+```
+
+Each `windows` tuple contains seconds, request threshold and points. Hard limits
+still apply at all scores. Without CAPTCHA, `challenge_threshold` activates the
+stricter limits. With `captcha=captcha`, it triggers a CAPTCHA challenge.
+Avoid installing the middleware twice when trying these examples.
+
+Enable bot checks on selected JSON POST endpoints. New projects already mount
+the CAPTCHA router. In an existing project, mount it once as shown below.
+
+```python
+from lenapi import LENAPI, BotDetectionMiddleware
+from lenapi.captcha import Captcha
+
+app = LENAPI()
+captcha = Captcha(app=app)
+app.include_router(captcha.router(prefix="/captcha"))
+
+app.add_middleware(
+    BotDetectionMiddleware,
+    captcha=captcha,
+    protected_paths=["/login", "/register", "/password/reset"],
+    challenge_threshold=40,
+    strict_threshold=70,
+    block_threshold=90,
+    restriction_seconds=300,
+)
+```
+
+When challenged, the client receives HTTP 403 with `captcha_required` and
+`captcha_url`. Fetch the challenge and resubmit the original JSON with
+`captcha_id` and `answer`. The middleware verifies and consumes the challenge
+before the route runs. Keep normal password verification in the route. HTTP 429
+indicates a rate limit or temporary restriction. HTTP 503 indicates unavailable
+security storage. Only exact paths and POST requests are checked.
+
+Default frequency thresholds use fixed, clock-aligned windows. The highest
+applicable frequency score is used.
+
+| Window | Requests | Points |
+|---|---:|---:|
+| 1 second | 10 | 25 |
+| 10 seconds | 30 | 40 |
+| 60 seconds | 60 | 50 |
+| 5 minutes | 150 | 60 |
+| 10 minutes | 300 | 70 |
+
+CAPTCHA failures add 15, 35 or 60 points for 1, 2 or 3 failures in a
+30-second window, or 80 for 5 in 60 seconds. Rate-limit violations add
+10, 35, 50 or 70 points at 1, 2, 4 or 10 violations in 10 minutes.
+HTTP 401 responses add 35 points at 3 failures and 55 at 5 in 60 seconds.
+The highest score per signal is added, capped at 100. Counters are per client
+IP and exact path. A successful CAPTCHA does not reset rate violations.
+
+The middleware also classifies known User-Agent claims without an extra
+dependency. Search crawlers, AI crawlers and HTTP clients have separate
+categories. Read the result from `request.state.get("bot_user_agent")` on a
+protected route. Set `detect_user_agents=False` to disable classification.
+The standalone `classify_user_agent()` helper is also available from `lenapi`.
+
+```python
+from lenapi import classify_user_agent
+
+agent = classify_user_agent("Googlebot/2.1")
+# {"name": "Googlebot", "category": "search_crawler", "verified": False}
+```
+
+These labels are unverified header claims. They do not change the risk score,
+trigger CAPTCHA or block requests by themselves. Unknown and missing headers
+are reported separately. HTTP client labels can represent normal API callers.
+
+Hard limits default to 20 requests per second, 60 per 10 seconds, 120 per
+minute, 300 per 5 minutes and 600 per 10 minutes. At risk 70, stricter
+limits of 5 per second, 15 per 10 seconds and 30 per minute also apply.
+Customize `windows` with `(seconds, threshold, points)` tuples and
+`hard_limits` or `strict_limits` with `{seconds: maximum_requests}` mappings.
+Use shared Redis or migrated database security storage across workers. Memory
+storage is process-local. Configure trusted proxy handling so the ASGI client
+address is correct. Shared IPs can affect multiple users. Use an edge rate
+limiter for large floods, and tune limits for your traffic. These checks incur
+storage operations on each protected request.
+
 ## Optional GraphQL and SOAP
 
 GraphQL and SOAP are optional integrations. Install only the protocol you use:
@@ -1124,7 +1428,7 @@ To remove the gate, set `SAFE_GUARD_DOCS_URL = False` and restart the app. The a
 
 ### Built-in model admin and resource monitor
 
-The optional admin console is separate from the Swagger/ReDoc login and is served at `/admin/`. It uses stateless HTTP Basic authentication for its API requests. Enable it in `settings.py`, then run a migration and create an administrator. The first CLI-created superadmin has full access and can create other admin accounts and grant per-model permissions. If the project already had docs-admin accounts before this feature, create an additional account with the CLI; it becomes superadmin if no superadmin exists yet.
+The optional admin console is separate from the Swagger/ReDoc login and is served at `/admin/`. It uses expiring server side sessions, an HttpOnly cookie and CSRF tokens for changes. Direct HTTP Basic credentials are no longer accepted by the console API. Enable it in `settings.py`, then run a migration and create an administrator. The first CLI-created superadmin has full access and can create other admin accounts and grant per-model permissions.
 
 ```python
 # settings.py
@@ -1132,6 +1436,7 @@ ADMIN_ENABLED = True
 ADMIN_URL = "/admin/"
 ADMIN_SESSION_LIFETIME_SECONDS = 3600
 ADMIN_COOKIE_SECURE = None  # follows the ASGI HTTPS scheme
+# Set ADMIN_COOKIE_SECURE = True when serving over HTTPS in production.
 
 # Monitoring is optional and requires the admin console to be enabled.
 ADMIN_MONITORING_ENABLED = True
@@ -1145,7 +1450,7 @@ python lenora.py run
 
 The first SQL migration includes the framework `AdminUser` fields and session storage along with the imported app models. MongoDB initializes the admin collections through `migration`. Mongo collections need a corresponding `MongoDocument` class so the admin can safely render typed edit forms.
 
-Create `app/admin.py` to explicitly allow-list models and choose which fields are visible. Once this file exists, only models registered there appear in the console. `fields` selects displayed/editable fields, `readonly` displays selected fields without allowing changes, and `exclude` hides fields. Credential-like fields such as `password`, `api_key`, and `key_digest` remain hidden even if listed; use application routes that hash or rotate credentials.
+Create `app/admin.py` to allow-list models and choose which fields are visible. Only registered models and explicitly selected fields appear. `fields` selects displayed and editable fields, `readonly` displays selected fields without allowing changes, and `exclude` hides fields. Credential-like names such as `password`, `api_key`, and `api_key_hash` remain hidden even if listed. Use application routes to hash or rotate credentials.
 
 ```python
 # app/admin.py
@@ -1179,7 +1484,7 @@ admin.register(
 )
 ```
 
-When `app/admin.py` is absent, the console keeps its backward-compatible model discovery. Registered models show only the selected columns; readonly fields appear in record forms without editable controls, and excluded fields are omitted from both the UI and the API response. Update requests are checked against the same field allow-list. The console supports list/read, update, and delete; record creation is handled by application endpoints. Superadmins grant `view`, `read`, `write`, and `delete` independently. `view` controls whether a model appears in the sidebar, `read` allows listing records, `write` permits updates, and `delete` controls deletion.
+When `app/admin.py` is absent, no models are exposed. Record labels use the selected visible fields. Readonly fields appear without editable controls, and excluded fields are omitted from both the UI and the API response. Update requests are checked against the same field allow-list. The console supports list/read, update, and delete. Record creation is handled by application endpoints. Superadmins grant `view`, `read`, `write`, and `delete` independently. `view` controls whether a model appears in the sidebar, `read` allows listing records, `write` permits updates, and `delete` controls deletion.
 
 Admin accounts and model records use the selected SQL database or MongoDB. Disable the console with `ADMIN_ENABLED = False`; set `ADMIN_MONITORING_ENABLED = False` to hide its monitor. Resource metrics are available only to a superadmin when both settings are enabled:
 

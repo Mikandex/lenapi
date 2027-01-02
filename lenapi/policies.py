@@ -567,13 +567,32 @@ class _SignalPolicy(HTTPPolicy):
         self.mode, self.sink, self.threshold = mode, sink, threshold
 
     async def signals(self, scope):
+        from html import unescape
         from urllib.parse import unquote, unquote_plus
-        path = unquote(scope.get("path", ""))
+
+        def normalize(value, *, query=False):
+            # Bound decoding work while recognizing common nested encodings.
+            value = value[:16384]
+            decode = unquote_plus if query else unquote
+            for _ in range(3):
+                decoded = unescape(decode(value))
+                if decoded == value:
+                    break
+                value = decoded
+            return value
+
+        threat = re.compile(
+            r"(?i)(\.\./|<\s*script\b|<[^>]{0,512}\s+on\w+\s*=|"
+            r"javascript\s*:|\bunion\s+(?:all\s+)?select\b|"
+            r"\b(?:or|and)\s+['\"]?\d+['\"]?\s*=\s*['\"]?\d+)"
+        )
+        path = normalize(scope.get("path", ""))
         signals = []
-        if re.search(r"(?i)(\.\./|%2e%2e|<script|union\s+select)", path):
+        if len(scope.get("path", "")) > 16384 or threat.search(path):
             signals.append("suspicious_path")
-        query = unquote_plus(scope.get("query_string", b"").decode("latin-1"))
-        if re.search(r"(?i)(<script|union(?:\s|%20|\+)+select)", query):
+        raw_query = scope.get("query_string", b"")
+        query = normalize(raw_query.decode("latin-1"), query=True)
+        if len(raw_query) > 16384 or threat.search(query):
             signals.append("suspicious_query")
         return signals
 
@@ -589,7 +608,8 @@ class _SignalPolicy(HTTPPolicy):
 
 
 class ThreatDetectionMiddleware(_SignalPolicy):
-    pass
+    def __init__(self, app, *, mode="monitor", sink=None, threshold=1):
+        super().__init__(app, mode=mode, sink=sink, threshold=threshold)
 
 
 class RiskScoreMiddleware(_SignalPolicy):

@@ -2510,6 +2510,19 @@ class AdminUser(Model):
     permissions = TextField(default="{}", nullable=True)
 
 
+class SuspiciousIP(Model):
+    """Framework-owned directory of IP addresses flagged by the application."""
+
+    __tablename__ = "lenapi_suspicious_ips"
+
+    ip_address = IPField(unique=True, nullable=False)
+    reason = StringField(max_length=500, default="", nullable=False)
+    risk_score = IntegerField(default=100, nullable=False)
+    is_active = BooleanField(default=True, nullable=False)
+    created_at = DateTimeField(auto_add_now=True, nullable=False)
+    expires_at = DateTimeField(nullable=True)
+
+
 ADMIN_SESSION_TABLE = Table(
     project_object_name("lenapi_admin_sessions"),
     Model.metadata,

@@ -554,6 +554,7 @@ class Application(Router):
             engine=self.database.engine if self.database is not None else None,
             redis_url=redis_url,
             mongodb=self.mongodb,
+            namespace=project_namespace,
         )
         self.ip_flag_backend = self.security_storage
         self.cache = Cache(
@@ -587,6 +588,14 @@ class Application(Router):
     def subscriptions(self):
         from .policies import SubscriptionService
         return SubscriptionService()
+
+    @property
+    def ip_directory(self):
+        """Persistent suspicious-IP directory for the configured SQL database."""
+        if not hasattr(self, "_ip_directory"):
+            from .ip_directory import IPDirectory
+            self._ip_directory = IPDirectory(self.database, namespace=self.project_namespace)
+        return self._ip_directory
 
     def add_middleware(self, middleware_class, **options) -> None:
         """Add ASGI middleware, for example ``app.add_middleware(CORSMiddleware, ...)``.
@@ -1805,6 +1814,7 @@ class LENAPI(Application):
             project_namespace=getattr(project_settings, "PROJECT_NAMESPACE", None),
         )
         self.project_name = getattr(project_settings, "PROJECT_NAME", None)
+        self.captcha_secret = getattr(project_settings, "SECRET_KEY", None)
         self._email_settings = project_settings
         self.project_namespace = getattr(project_settings, "PROJECT_NAMESPACE", None)
         self.project_dir = (

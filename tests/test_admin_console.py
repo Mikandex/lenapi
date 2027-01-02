@@ -51,7 +51,23 @@ def basic_auth(username, password):
     return (b"authorization", f"Basic {value}".encode())
 
 
-def test_admin_console_login_model_crud_and_separate_permissions(tmp_path):
+def admin_login(app, username, password):
+    status, headers, body = asgi_request(
+        app, "/admin/api/login", method="POST",
+        headers=[(b"content-type", b"application/json")],
+        body=json.dumps({"username": username, "password": password}).encode(),
+    )
+    assert status == 200
+    cookie = headers[b"set-cookie"].split(b";", 1)[0]
+    return [(b"cookie", cookie), (b"x-csrf-token", json.loads(body)["csrf_token"].encode())]
+
+
+def test_admin_console_login_model_crud_and_separate_permissions(tmp_path, monkeypatch):
+    from lenapi.admin import AdminRegistry
+
+    registry = AdminRegistry()
+    registry.register(ConsoleRecord, fields=("name",))
+    monkeypatch.setattr("lenapi.admin.AdminConsole._registered_models", lambda self: dict(registry.items()))
     database = Database(f"sqlite:///{tmp_path / 'admin.sqlite3'}")
     Model.metadata.create_all(database.engine)
     app = Application(database=database, security_storage="memory", admin_enabled=True,
@@ -60,8 +76,7 @@ def test_admin_console_login_model_crud_and_separate_permissions(tmp_path):
     try:
         app.docs_guard.create_admin("root", "root@example.test", "very-secure-pass", is_superuser=True)
         assert asyncio.run(app.docs_guard.has_superuser()) is True
-        # Admin sign-in is stateless HTTP Basic; the browser does not need
-        # CSRF/session cookies to operate the console.
+        # The console uses an HttpOnly session cookie and a CSRF token.
         status, headers, body = asgi_request(app, "/admin")
         assert status == 200
         assert b"Admin sign in" in body
@@ -74,8 +89,9 @@ def test_admin_console_login_model_crud_and_separate_permissions(tmp_path):
             body=json.dumps({"username": "root", "password": "very-secure-pass"}).encode(),
         )
         assert status == 200
-        assert b"set-cookie" not in headers
-        auth_headers = [basic_auth("root", "very-secure-pass")]
+        assert b"HttpOnly" in headers[b"set-cookie"]
+        assert b"SameSite=Strict" in headers[b"set-cookie"]
+        auth_headers = admin_login(app, "root", "very-secure-pass")
 
         # Basic credentials on the admin console do not unlock separately
         # guarded Swagger docs.
@@ -139,10 +155,16 @@ def test_admin_console_login_model_crud_and_separate_permissions(tmp_path):
             }).encode(),
         )
         assert status == 201
-        reader_headers = [basic_auth("reader", "reader-password")]
+        reader_headers = admin_login(app, "reader", "reader-password")
         status, _, _ = asgi_request(
             app, f"/admin/api/models/console_record_test/{record_id}", method="DELETE",
             headers=reader_headers,
+        )
+        assert status == 403
+
+        status, _, _ = asgi_request(
+            app, f"/admin/api/models/console_record_test/{record_id}", method="DELETE",
+            headers=auth_headers[:1],
         )
         assert status == 403
 
@@ -171,7 +193,7 @@ def test_monitoring_requires_admin_and_superuser(tmp_path, monkeypatch):
         app.docs_guard.create_admin("root", "root@example.test", "very-secure-pass", is_superuser=True)
         status, _, _ = asgi_request(
             app, "/admin/api/monitor",
-            headers=[basic_auth("root", "very-secure-pass")],
+            headers=admin_login(app, "root", "very-secure-pass"),
         )
         assert status == 404
 
@@ -203,7 +225,7 @@ def test_monitoring_requires_admin_and_superuser(tmp_path, monkeypatch):
         )
         status, _, body = asgi_request(
             monitored_app, "/admin/api/monitor",
-            headers=[basic_auth("monitor-root", "very-secure-pass")],
+            headers=admin_login(monitored_app, "monitor-root", "very-secure-pass"),
         )
         assert status == 200 and b'"cpu_percent":12.5' in body
 
@@ -212,7 +234,7 @@ def test_monitoring_requires_admin_and_superuser(tmp_path, monkeypatch):
         )
         status, _, _ = asgi_request(
             monitored_app, "/admin/api/monitor",
-            headers=[basic_auth("monitor-reader", "reader-password")],
+            headers=admin_login(monitored_app, "monitor-reader", "reader-password"),
         )
         assert status == 403
     finally:
